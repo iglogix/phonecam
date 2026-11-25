@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Phone Camera</title>
+<style>
+  :root { --bg: #0b0c0b; --ink: #e9ece9; --muted: #98a19b; --accent: #4fb89d; --warn: #f1d98a; --err: #ef5a4c; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink);
+               font: 16px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  body { display: flex; flex-direction: column; align-items: center; justify-content: center;
+         gap: 14px; padding: 16px; text-align: center; }
+  canvas { width: min(100%, 720px, calc((100vh - 140px) * 16 / 9)); aspect-ratio: 16 / 9;
+           background: #000; border-radius: 10px; }
+  #status { font-size: 18px; font-weight: 600; }
+  #status.live { color: var(--accent); }
+  #status.warn { color: var(--warn); }
+  #status.err { color: var(--err); }
+  #detail { color: var(--muted); font-size: 14px; max-width: 34em; white-space: pre-line; }
+  button { font: inherit; font-weight: 600; color: #0c1512; background: var(--accent); border: 0;
+           border-radius: 10px; padding: 10px 20px; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<canvas id="out"></canvas>
+<div id="status">Starting…</div>
+<div id="detail"></div>
+<button id="retry" hidden>Try again</button>
+<script>
+// Sends this phone's camera to the computer as "Phone Camera".
+// camctl on the computer decides when to run and which lens/zoom to use:
+// it answers every frame with {run, facing, zoom}.
+const OUT_W = 1280, OUT_H = 720;     // fixed, so zooming never changes the size Teams sees
+const QUALITY = 0.8;
+const $ = id => document.getElementById(id);
+const canvas = $("out"), ctx = canvas.getContext("2d");
+canvas.width = OUT_W; canvas.height = OUT_H;
+const video = document.createElement("video");
+video.muted = true; video.playsInline = true;
+
+let cfg = { run: false };
+let stream = null, openFacing = null, wakeLock = null;
+let sent = 0, fps = 0, fpsSince = performance.now();
+
+// JPEG encoding is the slow step (~40 ms a frame on a Galaxy S9), so frames
+// are encoded in parallel by a few workers, then uploaded strictly in order
+// on `chain`. At most MAX_PENDING frames are in flight; beyond that camera
+// frames are skipped rather than piling up as delay.
+const ENCODERS = 3, MAX_PENDING = ENCODERS + 1;
+const encoderSrc = `
+  const c = new OffscreenCanvas(${OUT_W}, ${OUT_H}), x = c.getContext("2d");
+  onmessage = async e => {
+    const { bmp, seq } = e.data;
+    x.drawImage(bmp, 0, 0); bmp.close();
+    try { postMessage({ seq, blob: await c.convertToBlob({ type: "image/jpeg", quality: ${QUALITY} }) }); }
+    catch (err) { postMessage({ seq, blob: null }); }
+  };`;
+const encoders = Array.from({ length: ENCODERS },
+  () => new Worker(URL.createObjectURL(new Blob([encoderSrc], { type: "text/javascript" }))));
+let nextSeq = 0, nextUpload = 0, pending = 0, turn = 0;
+const encoded = new Map();          // seq -> blob (or null), waiting for its turn to upload
+let chain = Promise.resolve(), failure = null;
+
+for (const w of encoders) w.onmessage = e => {
+  encoded.set(e.data.seq, e.data.blob);
+  while (encoded.has(nextUpload)) {
+    const blob = encoded.get(nextUpload);
+    encoded.delete(nextUpload); nextUpload++;
+    chain = chain.then(() => blob && !failure && upload(blob))
+                 .catch(err => { failure = failure || err; })
+                 .finally(() => { pending--; });
+  }
+};
+
+async function encode() {
+  const bmp = await createImageBitmap(canvas);
+  pending++;
+  encoders[turn++ % ENCODERS].postMessage({ bmp, seq: nextSeq++ }, [bmp]);
+}
+
+async function drain() { while (pending > 0) await sleep(20); }
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+function say(text, cls = "", detail = "") {
+  $("status").textContent = text; $("status").className = cls;
+  $("detail").textContent = detail;
+}
+
+async function keepAwake() {
+  if (wakeLock || !("wakeLock" in navigator) || document.hidden) return;
+  try {
+    wakeLock = await navigator.wakeLock.request("screen");
+    wakeLock.addEventListener("release", () => { wakeLock = null; });
+  } catch (e) { /* the page still works; the screen may just turn off */ }
+}
+
+function closeCamera() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null; openFacing = null; video.srcObject = null;
+}
+
+async function openCamera(facing) {
+  closeCamera();
+  stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: {
+    facingMode: { ideal: facing === "front" ? "user" : "environment" },
+    width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } } });
+  openFacing = facing;
+  video.srcObject = stream;
+  await video.play();
+}
+
+function nextVideoFrame() {
+  return new Promise(r => "requestVideoFrameCallback" in video
+    ? video.requestVideoFrameCallback(() => r()) : setTimeout(r, 33));
+}
+
+// Centre-crop the camera picture to 16:9, then crop further for zoom.
+function draw(zoom) {
+  const vw = video.videoWidth, vh = video.videoHeight;
+  if (!vw || !vh) return false;
+  let sw = vw, sh = vw * OUT_H / OUT_W;
+  if (sh > vh) { sh = vh; sw = vh * OUT_W / OUT_H; }
+  sw /= zoom; sh /= zoom;
+  ctx.drawImage(video, (vw - sw) / 2, (vh - sh) / 2, sw, sh, 0, 0, OUT_W, OUT_H);
+  return true;
+}
+
+async function upload(blob) {
+  const res = await fetch("/api/frame", { method: "POST",
+    headers: { "Content-Type": "image/jpeg" }, body: blob });
+  if (!res.ok) throw new Error("the computer refused the picture (" + res.status + ")");
+  cfg = await res.json();
+  sent++;
+}
+
+function waitForTap() {
+  $("retry").hidden = false;
+  return new Promise(r => { $("retry").onclick = () => { $("retry").hidden = true; r(); }; });
+}
+
+async function run() {
+  for (;;) {
+    try {
+      if (!cfg.run) {
+        closeCamera();
+        say("Camera is off", "", "Start it from Camera Control on the computer.");
+        cfg = await (await fetch("/api/phone", { cache: "no-store" })).json();
+        if (!cfg.run) await sleep(1000);
+        continue;
+      }
+      if (document.hidden) { closeCamera(); await sleep(500); continue; }
+      if (openFacing !== cfg.facing) {
+        say("Opening the camera…", "", "If the phone asks, allow camera access.");
+        await openCamera(cfg.facing);
+        keepAwake();
+      }
+      if (failure) { const e = failure; failure = null; throw e; }
+      await nextVideoFrame();
+      if (pending >= MAX_PENDING || !draw(cfg.zoom)) continue;
+      await encode();
+      if (!cfg.run) { await drain(); continue; }
+      const now = performance.now();
+      if (now - fpsSince >= 1000) { fps = Math.round(sent * 1000 / (now - fpsSince)); sent = 0; fpsSince = now; }
+      const portrait = video.videoHeight > video.videoWidth;
+      say("Live on the computer", portrait ? "warn" : "live",
+          (portrait ? "Turn the phone sideways for the full picture.\n" : "") +
+          `${cfg.facing === "front" ? "Front" : "Back"} camera · ${cfg.zoom.toFixed(1)}× · ${OUT_W}×${OUT_H} · ${fps} fps\n` +
+          "Keep this page open and the phone plugged in.");
+    } catch (e) {
+      closeCamera();
+      await drain();
+      failure = null;
+      if (e.name === "NotAllowedError") {
+        say("Camera access is blocked", "err",
+            "Tap the icon left of the address bar → Permissions → Camera → Allow, then tap Try again.");
+        await waitForTap();
+      } else if (e.name === "NotReadableError" || e.name === "AbortError") {
+        say("Another app is using the camera", "err", "Close it, then tap Try again.");
+        await waitForTap();
+      } else if (e instanceof TypeError) {      // fetch failed: no route to the computer
+        say("Lost the computer", "warn", "Check the USB cable. Retrying…");
+        await sleep(1000);
+      } else {
+        say("Something went wrong", "err", String(e.message || e) + "\nRetrying…");
+        await sleep(2000);
+      }
+    }
+  }
+}
+
+document.addEventListener("visibilitychange", () => { if (!document.hidden) keepAwake(); });
+run();
+</script>
+</body>
+</html>

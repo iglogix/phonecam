@@ -1,0 +1,354 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Camera Control</title>
+<style>
+  :root {
+    --bg: #f3f4f1; --card: #ffffff; --ink: #1c1f1d; --muted: #68706b; --line: #dfe2dc;
+    --accent: #1f6f5c; --accent-ink: #ffffff; --rec: #c2362b; --warn-bg: #fdf3d7; --warn-ink: #6b4e00;
+    --stage: #121413;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #141615; --card: #1d201e; --ink: #e9ece9; --muted: #98a19b; --line: #2e3330;
+      --accent: #4fb89d; --accent-ink: #0c1512; --rec: #ef5a4c; --warn-bg: #3a3112; --warn-ink: #f1d98a;
+      --stage: #0a0b0a;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { display: flex; align-items: center; gap: 12px; padding: 18px 24px 6px; flex-wrap: wrap; }
+  h1 { font-size: 20px; margin: 0; font-weight: 650; letter-spacing: -0.01em; }
+  h2 { font-size: 12px; margin: 0 0 12px; text-transform: uppercase; letter-spacing: 0.08em;
+       color: var(--muted); font-weight: 600; }
+  .pill { font-size: 13px; padding: 3px 10px; border-radius: 999px; border: 1px solid var(--line);
+          color: var(--muted); background: var(--card); }
+  .pill.ok { color: var(--accent); border-color: currentColor; }
+  main { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(300px, 1fr); gap: 18px;
+         padding: 14px 24px 32px; max-width: 1280px; margin: 0 auto; }
+  @media (max-width: 860px) { main { grid-template-columns: 1fr; padding: 12px 16px 28px; }
+                              header { padding: 14px 16px 4px; } }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px; }
+  .side { display: flex; flex-direction: column; gap: 18px; min-width: 0; }
+  .stage { position: relative; background: var(--stage); border-radius: 12px; overflow: hidden;
+           aspect-ratio: 16 / 9; display: grid; place-items: center; }
+  .stage video { width: 100%; height: 100%; object-fit: contain; display: block; }
+  .stage .msg { position: absolute; inset: 0; display: grid; place-items: center; text-align: center;
+                color: #c9cfca; padding: 24px; font-size: 14px; }
+  .stage .msg button { margin-top: 10px; }
+  .stage .badge { position: absolute; left: 12px; top: 12px; background: rgba(0,0,0,.6); color: #fff;
+                  font-size: 12px; padding: 3px 8px; border-radius: 6px; font-variant-numeric: tabular-nums; }
+  .under { color: var(--muted); font-size: 13px; margin: 8px 2px 0; }
+  .row { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; flex-wrap: wrap; }
+  .row > label, .lbl { width: 62px; color: var(--muted); font-size: 13px; flex: none; }
+  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 9px; overflow: hidden; }
+  .seg button { border: 0; border-radius: 0; background: transparent; color: var(--ink); padding: 7px 18px; }
+  .seg button[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); }
+  button, select, input[type=text] { font: inherit; color: var(--ink); background: var(--card);
+         border: 1px solid var(--line); border-radius: 9px; padding: 8px 14px; }
+  button { cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  button.primary { background: var(--accent); color: var(--accent-ink); border-color: transparent; font-weight: 600; }
+  button.rec { background: var(--rec); color: #fff; border-color: transparent; font-weight: 600; }
+  button.wide { width: 100%; padding: 11px 14px; }
+  input[type=range] { flex: 1; min-width: 120px; accent-color: var(--accent); }
+  input[type=text] { flex: 1; min-width: 0; }
+  .val { width: 44px; text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; }
+  .note { background: var(--warn-bg); color: var(--warn-ink); border-radius: 9px; padding: 9px 12px;
+          font-size: 13px; margin-bottom: 12px; white-space: pre-line; }
+  .note.err { border: 1px solid var(--rec); }
+  .recline { display: flex; align-items: center; gap: 12px; margin: 12px 0 0; color: var(--muted); font-size: 13px; }
+  .timer { font-size: 22px; font-weight: 650; color: var(--ink); font-variant-numeric: tabular-nums; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--rec); animation: blink 1.2s infinite; }
+  @keyframes blink { 50% { opacity: .25; } }
+  @media (prefers-reduced-motion: reduce) { .dot { animation: none; } }
+  ul.recs { list-style: none; margin: 0; padding: 0; }
+  ul.recs li { padding: 10px 0; border-top: 1px solid var(--line); }
+  ul.recs li:first-child { border-top: 0; padding-top: 0; }
+  ul.recs .name { font-size: 13px; overflow-wrap: anywhere; }
+  ul.recs .meta { color: var(--muted); font-size: 12px; margin-bottom: 6px; }
+  ul.recs audio { width: 100%; height: 34px; }
+  .empty { color: var(--muted); font-size: 13px; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Camera Control</h1>
+  <span id="phonePill" class="pill">Checking…</span>
+</header>
+<main>
+  <section>
+    <div class="stage">
+      <video id="video" autoplay muted playsinline hidden></video>
+      <div id="stageMsg" class="msg"><div><span id="stageText">Camera is off.</span><br>
+        <button id="previewBtn" hidden>Show preview</button></div></div>
+      <div id="badge" class="badge" hidden></div>
+    </div>
+    <p class="under">This is what Teams sees. In Teams, choose the camera named <b>Phone Camera</b>.
+      After a change, turn the camera off and on in Teams if its picture freezes.</p>
+  </section>
+
+  <div class="side">
+    <section class="card">
+      <h2>Camera</h2>
+      <div id="camNote" class="note" hidden></div>
+      <div id="camErr" class="note err" hidden></div>
+      <div class="row" id="phoneRow" hidden>
+        <label for="phoneSel">Phone</label>
+        <select id="phoneSel"></select>
+      </div>
+      <div class="row">
+        <span class="lbl">Lens</span>
+        <div class="seg" role="group" aria-label="Lens">
+          <button id="front" aria-pressed="true">Front</button>
+          <button id="back" aria-pressed="false">Back</button>
+        </div>
+      </div>
+      <div class="row">
+        <label for="zoom">Zoom</label>
+        <input id="zoom" type="range" min="1" max="4" step="0.1" value="1">
+        <span id="zoomVal" class="val">1.0×</span>
+      </div>
+      <button id="camBtn" class="primary wide">Start camera</button>
+    </section>
+
+    <section class="card">
+      <h2>Call recorder</h2>
+      <div id="recNote" class="note" hidden></div>
+      <div id="recErr" class="note err" hidden></div>
+      <div class="row" id="nameRow">
+        <label for="recName">Name</label>
+        <input id="recName" type="text" maxlength="60" placeholder="optional, e.g. acme interview">
+      </div>
+      <button id="recBtn" class="rec wide">Start recording</button>
+      <div class="recline">
+        <span id="recDot" class="dot" hidden></span>
+        <span id="timer" class="timer" hidden>00:00</span>
+        <span id="micLine"></span>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Recordings</h2>
+      <ul id="recs" class="recs"></ul>
+      <div id="recsEmpty" class="empty">No recordings yet.</div>
+    </section>
+  </div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+let state = null;          // last state from the server
+let want = { facing: "front", zoom: 1 };   // what the controls show
+let busy = false;          // a camera change is in flight
+let synced = false;        // controls were initialised from a running stream
+let preview = null;        // MediaStream shown in the page
+let previewDenied = false;
+let opening = false;       // a preview request (possibly a permission prompt) is pending
+let lastPreviewTry = 0;
+let lastRecKey = "";
+
+async function api(path, body) {
+  const res = await fetch(path, body ? { method: "POST", headers: { "Content-Type": "application/json" },
+                                         body: JSON.stringify(body) } : undefined);
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || "request failed");
+  return data;
+}
+
+function show(el, text) { el.hidden = !text; if (text) el.textContent = text; }
+
+function phones() { return state ? state.phones.filter(p => p.state === "device") : []; }
+function chosen() { const r = phones(); return r.find(p => p.serial === $("phoneSel").value) || r[0]; }
+const active = s => s.running || s.reconnecting || s.waiting;
+
+function render() {
+  if (!state) return;
+  const ready = phones(), s = state.stream, r = state.recorder;
+
+  // phone pill and selector
+  const pill = $("phonePill");
+  if (ready.length) {
+    pill.textContent = ready.length === 1 ? (ready[0].model || ready[0].serial) : ready.length + " phones";
+    pill.className = "pill ok";
+  } else {
+    pill.textContent = "No phone"; pill.className = "pill";
+  }
+  const sel = $("phoneSel"), keep = sel.value;
+  $("phoneRow").hidden = ready.length < 2;
+  sel.replaceChildren(...ready.map(p => new Option(p.model || p.serial, p.serial)));
+  if (ready.some(p => p.serial === keep)) sel.value = keep;
+
+  // camera notes
+  let note = "";
+  if (!state.loopback) note = "The virtual camera driver is not loaded. Restart the computer, or run:\nsudo modprobe v4l2loopback";
+  else if (state.phones.some(p => p.state === "unauthorized")) note = "The phone is asking \"Allow USB debugging?\". Unlock it and tap Allow.";
+  else if (!ready.length) note = "No phone found. Plug it in with a data cable and turn on USB debugging (Settings → System → Developer options).";
+  else if (!s.running && !s.waiting && chosen() && chosen().android < 12) note = `This phone runs Android ${chosen().android}, too old to stream directly. Start camera opens a camera page in its Chrome instead.`;
+  else if (state.native_webcam && !s.running) note = "The phone is in its own Webcam mode. Start camera switches it over to this app, and any program using the phone's built-in webcam loses its picture.";
+  show($("camNote"), note);
+
+  // camera controls
+  if (s.running && !synced && !busy) { want = { facing: s.facing, zoom: s.zoom }; synced = true; }
+  if (!s.running) synced = false;
+  $("front").setAttribute("aria-pressed", want.facing === "front");
+  $("back").setAttribute("aria-pressed", want.facing === "back");
+  if (document.activeElement !== $("zoom")) $("zoom").value = want.zoom;
+  $("zoomVal").textContent = Number($("zoom").value).toFixed(1) + "×";
+  const camBtn = $("camBtn");
+  camBtn.textContent = busy ? "Working…" : active(s) ? "Stop camera" : "Start camera";
+  camBtn.className = (active(s) ? "" : "primary ") + "wide";
+  for (const id of ["camBtn", "front", "back", "zoom"]) $(id).disabled = busy;
+
+  // stage
+  const live = !!preview;
+  $("video").hidden = !live;
+  $("stageMsg").hidden = live;
+  $("stageText").textContent = busy ? "Applying…"
+    : s.waiting ? "Waiting for the phone. Its Chrome has the camera page open: unlock the phone, allow camera access if asked, and keep that page on screen."
+    : s.reconnecting ? "The camera dropped. Reconnecting… Check that the phone is plugged in and no app on it is using the camera."
+    : !s.running ? "Camera is off."
+    : previewDenied ? "Camera is on. Allow camera access for this page to see the preview." : "Camera is on. If the browser asks, allow camera access to see the preview here.";
+  $("previewBtn").hidden = !(s.running && previewDenied && !busy);
+  $("badge").hidden = !s.running;
+  if (s.running) $("badge").textContent = `${s.facing} · ${s.zoom.toFixed(1)}× · ${s.width}×${s.height}`
+    + (s.source === "browser" ? ` · ${s.fps} fps` : "");
+
+  // recorder
+  $("recBtn").textContent = r.recording ? "Stop recording" : "Start recording";
+  $("recBtn").className = (r.recording ? "" : "rec ") + "wide";
+  $("nameRow").hidden = r.recording;
+  $("recDot").hidden = $("timer").hidden = !r.recording;
+  $("micLine").textContent = r.mic ? "Microphone: " + r.mic : "";
+  show($("recNote"), r.mic_muted ? `The microphone "${r.mic}" is muted, so your own voice will not be recorded.` : "");
+  tick();
+
+  // recordings (rebuild only when the list changes, so playback is not interrupted)
+  const key = JSON.stringify(state.recordings.map(x => [x.name, r.recording && r.file && r.file.endsWith("/" + x.name) ? 0 : x.size]));
+  if (key !== lastRecKey) {
+    lastRecKey = key;
+    $("recsEmpty").hidden = state.recordings.length > 0;
+    $("recs").replaceChildren(...state.recordings.map(x => {
+      const li = document.createElement("li");
+      const name = document.createElement("div"); name.className = "name"; name.textContent = x.name;
+      const meta = document.createElement("div"); meta.className = "meta";
+      const inProgress = r.recording && r.file && r.file.endsWith("/" + x.name);
+      meta.textContent = new Date(x.mtime * 1000).toLocaleString() + " · " +
+        (inProgress ? "recording now" : (x.size / 1048576).toFixed(1) + " MB");
+      li.append(name, meta);
+      if (!inProgress) {
+        const audio = document.createElement("audio");
+        audio.controls = true; audio.preload = "none"; audio.src = "/recordings/" + encodeURIComponent(x.name);
+        li.append(audio);
+      }
+      return li;
+    }));
+  }
+}
+
+function tick() {
+  const r = state && state.recorder;
+  if (!r || !r.recording || !r.started) return;
+  const sec = Math.max(0, Math.floor(Date.now() / 1000 - r.started));
+  const pad = n => String(n).padStart(2, "0");
+  $("timer").textContent = (sec >= 3600 ? Math.floor(sec / 3600) + ":" : "") + pad(Math.floor(sec / 60) % 60) + ":" + pad(sec % 60);
+}
+
+// ---- preview: this page opens the same "Phone Camera" device Teams uses
+
+function closePreview() {
+  if (preview) preview.getTracks().forEach(t => t.stop());
+  preview = null; $("video").srcObject = null;
+}
+
+async function openPreview(userAsked) {
+  if (preview || opening || !state || !state.stream.running) return;
+  if (previewDenied && !userAsked) return;
+  lastPreviewTry = Date.now();
+  opening = true;
+  try {
+    const find = async () => (await navigator.mediaDevices.enumerateDevices())
+      .find(d => d.kind === "videoinput" && d.label.includes("Phone Camera"));
+    let dev = await find();
+    if (!dev) {      // labels are hidden until camera permission is granted
+      const tmp = await navigator.mediaDevices.getUserMedia({ video: true });
+      tmp.getTracks().forEach(t => t.stop());
+      dev = await find();
+    }
+    if (dev) {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { deviceId: { exact: dev.deviceId } } });
+      if (busy || !state.stream.running) stream.getTracks().forEach(t => t.stop());
+      else {
+        preview = stream; previewDenied = false;
+        stream.getVideoTracks()[0].addEventListener("ended", () => { if (preview === stream) { closePreview(); render(); } });
+        $("video").srcObject = stream;
+      }
+    }
+  } catch (e) {
+    if (e.name === "NotAllowedError") previewDenied = true;
+  }
+  opening = false;
+  render();
+}
+
+// ---- actions
+
+async function camera(action) {
+  if (busy) return;
+  busy = true; show($("camErr"), ""); closePreview(); render();
+  try {
+    const body = action === "stop" ? { action } :
+      { action: "start", facing: want.facing, zoom: want.zoom, serial: $("phoneSel").value || undefined };
+    const res = await api("/api/stream", body);
+    state = res.state;
+    if (!res.ok) show($("camErr"), res.error);
+    else synced = true;
+  } catch (e) { show($("camErr"), e.message); }
+  busy = false; render();
+  setTimeout(() => openPreview(false), 400);
+}
+
+function changed() { render(); if (state && (state.stream.running || state.stream.waiting)) camera("start"); }
+
+$("front").onclick = () => { want.facing = "front"; changed(); };
+$("back").onclick = () => { want.facing = "back"; changed(); };
+$("zoom").oninput = () => { $("zoomVal").textContent = Number($("zoom").value).toFixed(1) + "×"; };
+$("zoom").onchange = () => { want.zoom = Number($("zoom").value); changed(); };
+$("camBtn").onclick = () => camera(state && active(state.stream) ? "stop" : "start");
+$("previewBtn").onclick = () => openPreview(true);
+
+$("recBtn").onclick = async () => {
+  const btn = $("recBtn"); btn.disabled = true; show($("recErr"), "");
+  try {
+    const recording = state && state.recorder.recording;
+    const res = await api("/api/recorder", recording ? { action: "stop" } : { action: "start", name: $("recName").value });
+    state = res.state;
+    if (!res.ok) show($("recErr"), res.error);
+    else if (recording) $("recName").value = "";
+  } catch (e) { show($("recErr"), e.message); }
+  btn.disabled = false; render();
+};
+
+async function poll() {
+  if (!busy) {
+    try {
+      const fresh = await api("/api/state");
+      if (!busy) { state = fresh; render(); }
+      if (state.stream.running && !preview && Date.now() - lastPreviewTry > 3000) openPreview(false);
+      if (!state.stream.running && preview) { closePreview(); render(); }
+    } catch (e) {
+      $("phonePill").textContent = "Control program is not running"; $("phonePill").className = "pill";
+    }
+  }
+  setTimeout(poll, 2000);
+}
+setInterval(tick, 1000);
+poll();
+</script>
+</body>
+</html>
