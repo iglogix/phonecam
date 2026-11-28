@@ -36,7 +36,7 @@ case "${1:-open}" in
     xdg-open "$URL" >/dev/null 2>&1 || true
     ;;
   stop)
-    pkill -f "camctl/camctl.py" && echo "Stopped." || echo "Not running."
+    pkill -f "^python3 (.*/)?camctl\.py( |$)" && echo "Stopped." || echo "Not running."
     ;;
   status)
     if up; then echo "Running at $URL"; else echo "Not running."; fi
