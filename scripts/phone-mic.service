@@ -1,0 +1,22 @@
+# phone-mic.service — the "Phone Mic" virtual microphone (systemd user unit).
+#
+# A PipeWire loopback: whatever plays into the output "Phone Mic feed
+# (internal)" comes out of the input "Phone Mic", which Teams/Chrome list as a
+# microphone. `phonecam ... mic` points scrcpy's audio (the phone's mic) at the
+# feed. With nothing playing, Phone Mic is silent.
+#
+# Install:  systemctl --user enable --now "$PWD/scripts/phone-mic.service"
+[Unit]
+Description=Phone Mic virtual microphone (PipeWire loopback)
+After=pipewire.service wireplumber.service
+Wants=pipewire.service
+
+[Service]
+ExecStart=/usr/bin/pw-loopback --name phone-mic --channels 1 --channel-map "[ MONO ]" \
+  --capture-props "{ node.name=phone_mic_feed node.description=\"Phone Mic feed (internal)\" media.class=Audio/Sink priority.session=0 }" \
+  --playback-props "{ node.name=phone_mic node.description=\"Phone Mic\" media.class=Audio/Source priority.session=0 }"
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

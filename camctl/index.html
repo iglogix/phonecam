@@ -57,6 +57,7 @@
   button.wide { width: 100%; padding: 11px 14px; }
   input[type=range] { flex: 1; min-width: 120px; accent-color: var(--accent); }
   input[type=text] { flex: 1; min-width: 0; }
+  #micHint { margin: -4px 0 14px; }
   .val { width: 44px; text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; }
   .note { background: var(--warn-bg); color: var(--warn-ink); border-radius: 9px; padding: 9px 12px;
           font-size: 13px; margin-bottom: 12px; white-space: pre-line; }
@@ -114,6 +115,14 @@
         <input id="zoom" type="range" min="1" max="4" step="0.1" value="1">
         <span id="zoomVal" class="val">1.0×</span>
       </div>
+      <div class="row">
+        <span class="lbl">Mic</span>
+        <div class="seg" role="group" aria-label="Phone microphone">
+          <button id="micOff" aria-pressed="true">Off</button>
+          <button id="micOn" aria-pressed="false">Phone</button>
+        </div>
+      </div>
+      <p id="micHint" class="under" hidden></p>
       <button id="camBtn" class="primary wide">Start camera</button>
     </section>
 
@@ -144,7 +153,7 @@
 <script>
 const $ = id => document.getElementById(id);
 let state = null;          // last state from the server
-let want = { facing: "front", zoom: 1 };   // what the controls show
+let want = { facing: "front", zoom: 1, mic: false };   // what the controls show
 let busy = false;          // a camera change is in flight
 let synced = false;        // controls were initialised from a running stream
 let preview = null;        // MediaStream shown in the page
@@ -194,16 +203,23 @@ function render() {
   show($("camNote"), note);
 
   // camera controls
-  if (s.running && !synced && !busy) { want = { facing: s.facing, zoom: s.zoom }; synced = true; }
+  if (s.running && !synced && !busy) { want = { facing: s.facing, zoom: s.zoom, mic: s.source === "browser" ? want.mic : !!s.mic }; synced = true; }
   if (!s.running) synced = false;
   $("front").setAttribute("aria-pressed", want.facing === "front");
   $("back").setAttribute("aria-pressed", want.facing === "back");
   if (document.activeElement !== $("zoom")) $("zoom").value = want.zoom;
   $("zoomVal").textContent = Number($("zoom").value).toFixed(1) + "×";
+  $("micOff").setAttribute("aria-pressed", !want.mic);
+  $("micOn").setAttribute("aria-pressed", want.mic);
+  const oldPhone = s.source === "browser" || (!active(s) && chosen() && chosen().android < 12);
+  show($("micHint"), !want.mic ? ""
+    : oldPhone ? "This phone is too old to send its microphone. Use your headset mic in Teams."
+    : s.running && s.mic ? "Phone mic is on. In Teams, choose the microphone named Phone Mic."
+    : "The phone's microphone will be sent as Phone Mic. Choose it in Teams.");
   const camBtn = $("camBtn");
   camBtn.textContent = busy ? "Working…" : active(s) ? "Stop camera" : "Start camera";
   camBtn.className = (active(s) ? "" : "primary ") + "wide";
-  for (const id of ["camBtn", "front", "back", "zoom"]) $(id).disabled = busy;
+  for (const id of ["camBtn", "front", "back", "zoom", "micOff", "micOn"]) $(id).disabled = busy;
 
   // stage
   const live = !!preview;
@@ -217,7 +233,7 @@ function render() {
   $("previewBtn").hidden = !(s.running && previewDenied && !busy);
   $("badge").hidden = !s.running;
   if (s.running) $("badge").textContent = `${s.facing} · ${s.zoom.toFixed(1)}× · ${s.width}×${s.height}`
-    + (s.source === "browser" ? ` · ${s.fps} fps` : "");
+    + (s.source === "browser" ? ` · ${s.fps} fps` : "") + (s.mic ? " · mic" : "");
 
   // recorder
   $("recBtn").textContent = r.recording ? "Stop recording" : "Start recording";
@@ -303,7 +319,7 @@ async function camera(action) {
   busy = true; show($("camErr"), ""); closePreview(); render();
   try {
     const body = action === "stop" ? { action } :
-      { action: "start", facing: want.facing, zoom: want.zoom, serial: $("phoneSel").value || undefined };
+      { action: "start", facing: want.facing, zoom: want.zoom, mic: want.mic, serial: $("phoneSel").value || undefined };
     const res = await api("/api/stream", body);
     state = res.state;
     if (!res.ok) show($("camErr"), res.error);
@@ -317,6 +333,8 @@ function changed() { render(); if (state && (state.stream.running || state.strea
 
 $("front").onclick = () => { want.facing = "front"; changed(); };
 $("back").onclick = () => { want.facing = "back"; changed(); };
+$("micOff").onclick = () => { want.mic = false; changed(); };
+$("micOn").onclick = () => { want.mic = true; changed(); };
 $("zoom").oninput = () => { $("zoomVal").textContent = Number($("zoom").value).toFixed(1) + "×"; };
 $("zoom").onchange = () => { want.zoom = Number($("zoom").value); changed(); };
 $("camBtn").onclick = () => camera(state && active(state.stream) ? "stop" : "start");

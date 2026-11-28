@@ -116,8 +116,9 @@ class FakeSystem:
         if self.spawn_survives:
             facing, zoom = argv[1], float(argv[2])
             w, h, x, y = camctl.crop_for_zoom(zoom)
+            audio = "--audio-source=mic" if argv[3:4] == ["mic"] else "--no-audio"
             self.procs[pid] = ["scrcpy", "--video-source=camera",
-                               f"--camera-facing={facing}", f"--crop={w}:{h}:{x}:{y}"]
+                               f"--camera-facing={facing}", f"--crop={w}:{h}:{x}:{y}", audio]
         return pid
 
     def scrcpy_procs(self):
@@ -172,7 +173,12 @@ class PureFunctionTests(unittest.TestCase):
 
     def test_parse_stream(self):
         self.assertEqual(camctl.parse_stream(SCRCPY_ARGV),
-                         {"facing": "back", "zoom": 2.0, "width": 960, "height": 536})
+                         {"facing": "back", "zoom": 2.0, "width": 960, "height": 536,
+                          "mic": False})
+
+    def test_parse_stream_sees_the_phone_mic(self):
+        argv = SCRCPY_ARGV[:6] + ["--audio-source=mic"] + SCRCPY_ARGV[7:]
+        self.assertTrue(camctl.parse_stream(argv)["mic"])
 
     def test_parse_stream_without_crop_is_zoom_1(self):
         argv = ["scrcpy", "--video-source=camera", "--camera-facing=front"]
@@ -180,10 +186,12 @@ class PureFunctionTests(unittest.TestCase):
 
     def test_validate_stream_request(self):
         self.assertEqual(camctl.validate_stream_request({"facing": "back", "zoom": "2"}),
-                         ("back", 2.0, None))
-        self.assertEqual(camctl.validate_stream_request({}), ("front", 1.0, None))
+                         ("back", 2.0, None, False))
+        self.assertEqual(camctl.validate_stream_request({}), ("front", 1.0, None, False))
+        self.assertEqual(camctl.validate_stream_request({"mic": True}), ("front", 1.0, None, True))
         for bad in ({"facing": "side"}, {"zoom": 0.5}, {"zoom": 9}, {"zoom": "x"},
-                    {"zoom": float("nan")}, {"serial": "a; rm -rf /"}, {"serial": "-s"}):
+                    {"zoom": float("nan")}, {"serial": "a; rm -rf /"}, {"serial": "-s"},
+                    {"mic": "yes"}, {"mic": 1}):
             with self.assertRaises(ValueError, msg=bad):
                 camctl.validate_stream_request(bad)
 
@@ -239,6 +247,14 @@ class AppTests(unittest.TestCase):
         self.assertNotIn("ANDROID_SERIAL", self.sys.spawned[0][1])
         st = self.app.state()["stream"]
         self.assertEqual((st["running"], st["facing"], st["zoom"]), (True, "back", 2.0))
+
+    def test_stream_start_with_the_phone_mic(self):
+        self.assertEqual(self.app.stream_start("front", 1.0, None, mic=True), {"ok": True})
+        self.assertEqual(self.sys.spawned[0][0], ["/x/phonecam", "front", "1.0", "mic"])
+        self.assertTrue(self.app.state()["stream"]["mic"])
+        self.app.stream_start("front", 1.0, None)          # turning the mic off again
+        self.assertEqual(self.sys.spawned[1][0], ["/x/phonecam", "front", "1.0"])
+        self.assertFalse(self.app.state()["stream"]["mic"])
 
     def test_stream_start_replaces_running_stream_and_passes_serial(self):
         self.app.stream_start("front", 1.0, None)
@@ -366,18 +382,19 @@ class HttpIntegrationTests(HttpBase):
 
     def test_full_cycle_twice(self):
         # Run the whole flow twice to catch state leaking between runs.
-        for _ in range(2):
+        for mic in (True, False):
             status, st = self.json("GET", "/api/state")
             self.assertEqual(status, 200)
             self.assertFalse(st["stream"]["running"])
             self.assertFalse(st["recorder"]["recording"])
 
             status, res = self.json("POST", "/api/stream",
-                                    {"action": "start", "facing": "back", "zoom": 1.5})
+                                    {"action": "start", "facing": "back", "zoom": 1.5,
+                                     "mic": mic})
             self.assertEqual((status, res["ok"]), (200, True))
             self.assertEqual(res["state"]["stream"],
                              {"running": True, "facing": "back", "zoom": 1.5,
-                              "width": 1280, "height": 720})
+                              "width": 1280, "height": 720, "mic": mic})
 
             status, res = self.json("POST", "/api/recorder", {"action": "start"})
             self.assertEqual((status, res["ok"]), (200, True))
@@ -389,6 +406,9 @@ class HttpIntegrationTests(HttpBase):
             self.assertFalse(res["state"]["stream"]["running"])
 
     def test_bad_input_is_a_400_and_starts_nothing(self):
+        status, res = self.json("POST", "/api/stream", {"action": "start", "mic": "on"})
+        self.assertEqual(status, 400)
+        self.assertIn("mic", res["error"])
         status, res = self.json("POST", "/api/stream", {"action": "start", "zoom": 99})
         self.assertEqual(status, 400)
         self.assertIn("zoom", res["error"])
@@ -466,6 +486,13 @@ class AutoRestartTests(unittest.TestCase):
         self.assertEqual(self.sys.spawned[-1],
                          (["/x/phonecam", "back", "2.0"], {"ANDROID_SERIAL": "MOTO0000001"}))
         self.assertEqual(len(self.sys.spawned), 2)
+
+    def test_restart_keeps_the_phone_mic(self):
+        self.app.stream_start("front", 1.5, None, mic=True)
+        self.drop()
+        self.app.watch_tick()
+        self.assertEqual(self.sys.spawned[-1][0], ["/x/phonecam", "front", "1.5", "mic"])
+        self.assertTrue(self.app.state()["stream"]["mic"])
 
     def test_running_stream_is_left_alone(self):
         self.app.stream_start("front", 1.5, None)
@@ -600,6 +627,11 @@ class BrowserAppTests(unittest.TestCase):
                          {"running": False, "waiting": True, "source": "browser",
                           "facing": "back", "zoom": 1.5})
         self.assertEqual(self.app.web_config(), {"run": True, "facing": "back", "zoom": 1.5})
+
+    def test_browser_path_ignores_the_mic_request(self):
+        self.assertEqual(self.app.stream_start("front", 1.0, S9, mic=True), {"ok": True})
+        self.assertEqual(self.sys.spawned, [])
+        self.assertNotIn("mic", self.app.state()["stream"])
 
     def test_frames_go_to_the_sink_and_show_as_running(self):
         self.app.stream_start("front", 1.0, S9)

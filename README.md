@@ -41,6 +41,12 @@ Nothing is installed on the phone in either case.
    ln -s "$PWD/scripts/callrec.sh" ~/.local/bin/callrec
    ```
 
+4. Optional, for the phone's microphone (Android 12+ phones): install the "Phone Mic" virtual microphone, a PipeWire loopback:
+
+   ```sh
+   systemctl --user enable --now "$PWD/scripts/phone-mic.service"
+   ```
+
 ## Use
 
 ```sh
@@ -54,16 +60,17 @@ For an older phone, *Start camera* opens the camera page in the phone's Chrome. 
 The pieces also work on their own:
 
 ```sh
-phonecam [front|back] [zoom 1-4]    # Android 12+: stream until Ctrl+C
-callrec                             # start or stop a recording (see callrec.sh for options)
+phonecam [front|back] [zoom 1-4] [mic]   # Android 12+: stream until Ctrl+C
+callrec                                  # start or stop a recording (see callrec.sh for options)
 ```
 
 ## How it works
 
 - **Android 12+:** `scripts/phonecam.sh` runs `scrcpy --video-source=camera --v4l2-sink=/dev/video10`. Zoom is a centre crop of the 1920x1080 capture.
 - **Older phones:** `camctl` runs `adb reverse tcp:8787 tcp:8787` and opens `http://localhost:8787/phone` in the phone's Chrome. `localhost` counts as a secure page, so the camera API works over plain HTTP. The page crops to 16:9 and applies zoom. It encodes 1280x720 JPEG frames in three web workers and posts them to `/api/frame`. There, `ffmpeg -f mjpeg … -f v4l2` writes them into the virtual camera. Measured on a Galaxy S9: about 24 fps, which is the rate its camera delivers to the browser. Lens and zoom changes go back to the phone in each frame's reply.
+- **Phone Mic:** with `mic` (or Mic → Phone on the control page), scrcpy also sends the phone's microphone into `phone-mic.service`, which shows up as the input **Phone Mic**. The browser path for older phones has no microphone. The audio routing is tested; a full run with a real phone mic is not yet.
 - If the phone drops (unplugged, camera taken by another app), camctl restarts the stream or restores the USB tunnel by itself until you press Stop.
-- `scripts/callrec.sh` mixes one microphone with the monitor of every output device into an MP3 in `~/Recordings/calls`.
+- `scripts/callrec.sh` mixes one microphone (Phone Mic while it is live, else a Bluetooth headset, else the default) with the monitor of every output device into an MP3 in `~/Recordings/calls`.
 
 ## Security notes
 

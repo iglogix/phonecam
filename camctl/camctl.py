@@ -78,7 +78,7 @@ def _zoom_from_width(width):
 
 
 def parse_stream(argv):
-    """scrcpy command line -> {facing, zoom, width, height}."""
+    """scrcpy command line -> {facing, zoom, width, height, mic}."""
     facing, width, height = "front", CAPTURE_W, CAPTURE_H
     for arg in argv:
         if arg.startswith("--camera-facing="):
@@ -89,11 +89,11 @@ def parse_stream(argv):
             except ValueError:
                 pass
     return {"facing": facing, "zoom": _zoom_from_width(width),
-            "width": width, "height": height}
+            "width": width, "height": height, "mic": "--audio-source=mic" in argv}
 
 
 def validate_stream_request(body):
-    """-> (facing, zoom, serial). Raises ValueError with a readable message."""
+    """-> (facing, zoom, serial, mic). Raises ValueError with a readable message."""
     facing = body.get("facing", "front")
     if facing not in ("front", "back"):
         raise ValueError("facing must be front or back")
@@ -106,7 +106,10 @@ def validate_stream_request(body):
     serial = body.get("serial") or None
     if serial is not None and not (isinstance(serial, str) and _SERIAL_RE.match(serial)):
         raise ValueError("serial is not a valid device id")
-    return facing, round(zoom, 1), serial
+    mic = body.get("mic", False)
+    if not isinstance(mic, bool):
+        raise ValueError("mic must be true or false")
+    return facing, round(zoom, 1), serial, mic
 
 
 def android_major(text):
@@ -332,7 +335,7 @@ class App:
         self.phonecam = phonecam
         self.callrec = callrec
         self.log_path = os.path.join(state_dir, "phonecam.log")
-        # (facing, zoom, serial) of the stream the user asked for, None once
+        # (facing, zoom, serial, mic) of the stream the user asked for, None once
         # they stop it. watch_tick() brings a dropped stream back from this.
         self.wanted = None
         self.lock = threading.RLock()
@@ -413,7 +416,9 @@ class App:
             self._web_stop()
             return self._stop()
 
-    def stream_start(self, facing, zoom, serial):
+    def stream_start(self, facing, zoom, serial, mic=False):
+        """mic: also send the phone's microphone to the "Phone Mic" device.
+        Only the scrcpy path can; the browser path ignores it."""
         with self.lock:
             target = serial or self._first_ready()
             version = self._android(target) if target else None
@@ -422,9 +427,9 @@ class App:
                 return self._web_start(facing, zoom, target)
             self.wanted = None
             self._web_stop()
-            result = self._start(facing, zoom, serial)
+            result = self._start(facing, zoom, serial, mic)
             if result["ok"]:
-                self.wanted = (facing, zoom, serial)
+                self.wanted = (facing, zoom, serial, mic)
             return result
 
     def _first_ready(self):
@@ -522,13 +527,13 @@ class App:
                 return
             if not self.wanted or self.sys.scrcpy_procs():
                 return
-            facing, zoom, serial = self.wanted
+            facing, zoom, serial, mic = self.wanted
             _, adb_out = self.sys.run([ADB, "devices", "-l"], timeout=5)
             ready = [p["serial"] for p in parse_adb_devices(adb_out)
                      if p["state"] == "device"]
             if serial not in ready if serial else not ready:
                 return
-            self._start(facing, zoom, serial)
+            self._start(facing, zoom, serial, mic)
 
     def _web_watch(self):
         """adb drops the tunnel when the phone is unplugged; put it back when
@@ -553,13 +558,14 @@ class App:
                 self.sys.kill(pid)
             self.sys.sleep(0.2)
 
-    def _start(self, facing, zoom, serial):
+    def _start(self, facing, zoom, serial, mic=False):
         stopped = self._stop()
         if not stopped["ok"]:
             return stopped
         self._leave_native_webcam(serial)
         env = {"ANDROID_SERIAL": serial} if serial else {}
-        pid = self.sys.spawn([self.phonecam, facing, str(zoom)], self.log_path, env)
+        argv = [self.phonecam, facing, str(zoom)] + (["mic"] if mic else [])
+        pid = self.sys.spawn(argv, self.log_path, env)
         deadline = self.sys.now() + 12
         while self.sys.now() < deadline:
             log = self.sys.read_text(self.log_path)

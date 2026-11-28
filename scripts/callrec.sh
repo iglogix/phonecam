@@ -13,8 +13,9 @@
 #
 # Recording runs in the background; the terminal can be closed.
 # Files go to ~/Recordings/calls (override: CALLREC_DIR).
-# Microphone: a connected Bluetooth headset mic if there is one, otherwise the
-# system default (override: CALLREC_MIC=<source node.name>).
+# Microphone: the phone's mic ("Phone Mic") while `phonecam ... mic` streams it,
+# else a connected Bluetooth headset mic, else the system default
+# (override: CALLREC_MIC=<source node.name>).
 set -euo pipefail
 
 OUT_DIR="${CALLREC_DIR:-$HOME/Recordings/calls}"
@@ -47,11 +48,22 @@ for o in json.load(sys.stdin):
 ' "$1"
 }
 
+# True while a scrcpy stream sends the phone's mic to "Phone Mic" (phonecam mic).
+phone_mic_live() {
+  local pid
+  for pid in $(pgrep -x scrcpy); do
+    tr '\0' '\n' <"/proc/$pid/cmdline" 2>/dev/null | grep -qx -- '--audio-source=mic' && return 0
+  done
+  return 1
+}
+
 # Sets mic (ffmpeg pulse source), mic_label and mic_muted (yes|no).
 pick_mic() {
-  local bt
+  local bt pm
   if [[ -n "${CALLREC_MIC:-}" ]]; then
     mic="$CALLREC_MIC"; mic_label="$CALLREC_MIC"; mic_muted=no
+  elif phone_mic_live && pm=$(nodes Audio/Source | grep -m1 $'^phone_mic\t'); then
+    IFS=$'\t' read -r mic mic_label mic_muted <<<"$pm"
   elif bt=$(nodes Audio/Source | grep -m1 '^bluez_input'); then
     IFS=$'\t' read -r mic mic_label mic_muted <<<"$bt"
   else
@@ -85,7 +97,8 @@ start() {
   mkdir -p "$OUT_DIR"
   out="$OUT_DIR/$(date +%F_%H%M%S)_${name// /_}.mp3"
 
-  mapfile -t sinks < <(nodes Audio/Sink | cut -f1)
+  # phone_mic_feed is the Phone Mic's internal input, not something heard.
+  mapfile -t sinks < <(nodes Audio/Sink | cut -f1 | grep -vx phone_mic_feed)
   if (( ${#sinks[@]} == 0 )); then
     echo "No output devices found (is PipeWire running?)." >&2; return 1
   fi
