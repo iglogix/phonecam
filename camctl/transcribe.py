@@ -9,6 +9,10 @@ import collections
 import io
 import json
 import math
+import os
+import queue
+import re
+import threading
 import urllib.error
 import urllib.request
 import uuid
@@ -245,3 +249,134 @@ class SttClient:
     def warm(self):
         """Load the model (speaches unloads it after 5 idle minutes)."""
         self.transcribe(b"\0\0" * RATE, None)
+
+
+# ------------------------------------------------------------- publishing
+
+class Subscription:
+    """One reader of the hub. Replayed events first, then live ones."""
+
+    MAX_QUEUED = 1000
+
+    def __init__(self, hub, replay):
+        self._hub = hub
+        self._replay = collections.deque(replay)
+        self._queue = queue.Queue(maxsize=self.MAX_QUEUED)
+        self.lost = False       # fell too far behind; reconnect with Last-Event-ID
+
+    def _offer(self, item):
+        if self.lost:
+            return
+        try:
+            self._queue.put_nowait(item)
+        except queue.Full:
+            self.lost = True
+
+    def get(self, timeout):
+        """(id, event), or None on timeout or once lost."""
+        if self._replay:
+            return self._replay.popleft()
+        if self.lost:
+            return None
+        try:
+            return self._queue.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    def close(self):
+        self._hub._unsubscribe(self)
+
+
+class Hub:
+    """Numbers events, keeps recent ones for resuming, fans them out."""
+
+    def __init__(self, replay=REPLAY_EVENTS):
+        self._lock = threading.Lock()
+        self._next = 1
+        self._recent = collections.deque(maxlen=replay)
+        self._session = None
+        self._lines = []            # (id, event) of the current session's lines and gaps
+        self._subs = []
+
+    def begin_session(self, session):
+        with self._lock:
+            self._session = session
+            self._lines = []
+
+    def publish(self, event):
+        with self._lock:
+            event_id = self._next
+            self._next += 1
+            item = (event_id, event)
+            self._recent.append(item)
+            if event.get("type") in ("line", "gap") and event.get("session") == self._session:
+                self._lines.append(item)
+            for sub in self._subs:
+                sub._offer(item)
+        return event_id
+
+    def lines(self):
+        with self._lock:
+            return [e for _, e in self._lines]
+
+    def subscribe(self, last_id):
+        with self._lock:
+            newest = self._next - 1
+            oldest = self._recent[0][0] if self._recent else self._next
+            if last_id is not None and oldest - 1 <= last_id <= newest:
+                replay = [item for item in self._recent if item[0] > last_id]
+            else:
+                replay = list(self._lines)
+            sub = Subscription(self, replay)
+            self._subs.append(sub)
+        return sub
+
+    def subscribers(self):
+        with self._lock:
+            return len(self._subs)
+
+    def _unsubscribe(self, sub):
+        with self._lock:
+            if sub in self._subs:
+                self._subs.remove(sub)
+
+
+def session_name(started, name):
+    clean = re.sub(r"[^A-Za-z0-9]+", "_", name or "").strip("_")[:60] or "call"
+    return f"{started:%Y-%m-%d_%H%M%S}_{clean}"
+
+
+class TranscriptFiles:
+    """<session>.transcript.jsonl and .txt, plus current.transcript.* links."""
+
+    def __init__(self, folder, session):
+        os.makedirs(folder, exist_ok=True)
+        base = os.path.join(folder, session + ".transcript")
+        self._jsonl = open(base + ".jsonl", "a", encoding="utf-8")
+        self._txt = open(base + ".txt", "a", encoding="utf-8")
+        for ext in ("jsonl", "txt"):
+            link = os.path.join(folder, "current.transcript." + ext)
+            tmp = link + ".new"
+            if os.path.lexists(tmp):
+                os.remove(tmp)
+            os.symlink(os.path.basename(base + "." + ext), tmp)
+            os.replace(tmp, link)
+
+    def write(self, event):
+        kind = event.get("type")
+        if kind not in ("line", "gap"):
+            return
+        self._jsonl.write(json.dumps(event, ensure_ascii=False) + "\n")
+        self._jsonl.flush()
+        hms = (event.get("start") or "")[11:19]
+        if kind == "line":
+            label = "Me" if event.get("speaker") == "me" else "Them"
+            text = f"{hms}  {label:<4}  {event.get('text', '')}"
+        else:
+            text = f"{hms}  --- gap: {round(event.get('seconds') or 0)} s of audio skipped ---"
+        self._txt.write(text + "\n")
+        self._txt.flush()
+
+    def close(self):
+        self._jsonl.close()
+        self._txt.close()

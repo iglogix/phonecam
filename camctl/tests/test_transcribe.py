@@ -9,6 +9,8 @@ import os
 import queue
 import socket
 import sys
+import tempfile
+from datetime import datetime, timedelta, timezone
 import threading
 import time
 import unittest
@@ -255,6 +257,133 @@ class SttClientTests(unittest.TestCase):
                          "Hi there")
         self.assertIsNone(clean({"text": "Thank you for watching."}))
         self.assertIsNone(clean({"text": "Продолжение следует..."}))
+
+
+def ev(kind, session="S1", text="hi", speaker="them", start="2026-12-02T14:03:12.410-05:00", **kw):
+    return {"type": kind, "session": session, "id": kw.pop("id", 1), "speaker": speaker,
+            "text": text, "start": start, "end": start, **kw}
+
+
+class HubTests(unittest.TestCase):
+    def test_ids_increase_across_sessions(self):
+        hub = transcribe.Hub()
+        hub.begin_session("A")
+        a = hub.publish(ev("line", "A"))
+        hub.begin_session("B")
+        b = hub.publish(ev("line", "B"))
+        self.assertGreater(b, a)
+
+    def test_new_subscriber_gets_current_lines_then_live(self):
+        hub = transcribe.Hub()
+        hub.begin_session("A")
+        hub.publish(ev("line", "A", text="one"))
+        hub.publish(ev("draft", "A", text="dr"))
+        hub.publish(ev("line", "A", text="two"))
+        sub = hub.subscribe(None)
+        self.addCleanup(sub.close)
+        got = [sub.get(0.1)[1]["text"] for _ in range(2)]
+        self.assertEqual(got, ["one", "two"])
+        self.assertIsNone(sub.get(0.05))
+        hub.publish(ev("draft", "A", text="live"))
+        self.assertEqual(sub.get(1)[1]["text"], "live")
+
+    def test_resume_from_last_id(self):
+        hub = transcribe.Hub()
+        hub.begin_session("A")
+        ids = [hub.publish(ev(k, "A", text=str(i))) for i, k in enumerate(["line", "line", "draft", "line"])]
+        sub = hub.subscribe(ids[1])
+        self.addCleanup(sub.close)
+        got = [sub.get(0.1) for _ in range(2)]
+        self.assertEqual([g[0] for g in got], ids[2:])
+        self.assertEqual(got[0][1]["type"], "draft")
+
+    def test_resume_older_than_buffer_falls_back(self):
+        hub = transcribe.Hub(replay=5)
+        hub.begin_session("A")
+        for i in range(20):
+            hub.publish(ev("line", "A", text=str(i)))
+        sub = hub.subscribe(1)
+        self.addCleanup(sub.close)
+        self.assertEqual(sub.get(0.1)[1]["text"], "0")    # all current lines, from the start
+
+    def test_resume_from_unknown_future_id_falls_back(self):
+        hub = transcribe.Hub()                 # e.g. camctl restarted, ids began again
+        hub.begin_session("A")
+        hub.publish(ev("line", "A", text="x"))
+        sub = hub.subscribe(9999)
+        self.addCleanup(sub.close)
+        self.assertEqual(sub.get(0.1)[1]["text"], "x")
+
+    def test_begin_session_resets_lines(self):
+        hub = transcribe.Hub()
+        hub.begin_session("A")
+        hub.publish(ev("line", "A"))
+        hub.publish(ev("gap", "A", seconds=3))
+        self.assertEqual(len(hub.lines()), 2)
+        hub.begin_session("B")
+        self.assertEqual(hub.lines(), [])
+
+    def test_slow_subscriber_does_not_block_publish(self):
+        hub = transcribe.Hub()
+        hub.begin_session("A")
+        sub = hub.subscribe(None)
+        self.addCleanup(sub.close)
+        t0 = time.monotonic()
+        for i in range(10000):
+            hub.publish(ev("draft", "A", text=str(i)))
+        self.assertLess(time.monotonic() - t0, 2)
+        self.assertTrue(sub.lost)
+        self.assertIsNone(sub.get(0.01))
+
+    def test_closed_subscription_gets_nothing_more(self):
+        hub = transcribe.Hub()
+        sub = hub.subscribe(None)
+        sub.close()
+        hub.publish(ev("line"))
+        self.assertEqual(hub.subscribers(), 0)
+
+
+class TranscriptFilesTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+
+    def test_files_written_and_current_links(self):
+        files = transcribe.TranscriptFiles(self.dir.name, "2026-12-02_140300_call")
+        files.write(ev("line", text="Can you walk me through it?", speaker="them"))
+        files.write(ev("draft", text="ignored"))
+        files.write(ev("line", text="Yes.", speaker="me", start="2026-12-02T14:03:19.000-05:00"))
+        files.write(ev("gap", seconds=4.2))
+        files.close()
+        base = os.path.join(self.dir.name, "2026-12-02_140300_call.transcript")
+        with open(base + ".jsonl") as f:
+            rows = [json.loads(line) for line in f]
+        self.assertEqual([r["type"] for r in rows], ["line", "line", "gap"])
+        with open(base + ".txt") as f:
+            txt = f.read().splitlines()
+        self.assertEqual(txt[0], "14:03:12  Them  Can you walk me through it?")
+        self.assertEqual(txt[1], "14:03:19  Me    Yes.")
+        self.assertIn("gap: 4 s of audio skipped", txt[2])
+        self.assertEqual(os.path.realpath(os.path.join(self.dir.name, "current.transcript.txt")),
+                         os.path.realpath(base + ".txt"))
+        second = transcribe.TranscriptFiles(self.dir.name, "2026-12-02_150000_next")
+        second.close()
+        self.assertTrue(os.path.realpath(os.path.join(self.dir.name, "current.transcript.jsonl"))
+                        .endswith("2026-12-02_150000_next.transcript.jsonl"))
+
+    def test_lines_are_flushed_as_written(self):
+        files = transcribe.TranscriptFiles(self.dir.name, "S")
+        self.addCleanup(files.close)
+        files.write(ev("line", text="now"))
+        with open(os.path.join(self.dir.name, "current.transcript.txt")) as f:
+            self.assertIn("now", f.read())
+
+    def test_session_name_sanitised(self):
+        start = datetime(2026, 12, 2, 14, 3, 0)
+        self.assertEqual(transcribe.session_name(start, "../etc/pass wd"),
+                         "2026-12-02_140300_etc_pass_wd")
+        self.assertEqual(transcribe.session_name(start, ""), "2026-12-02_140300_call")
+        self.assertEqual(len(transcribe.session_name(start, "x" * 200)), len("2026-12-02_140300_") + 60)
 
 
 if __name__ == "__main__":
