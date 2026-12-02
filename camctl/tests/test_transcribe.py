@@ -15,6 +15,7 @@ import threading
 import time
 import unittest
 import wave
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -164,11 +165,14 @@ class FakeSpeaches:
                     status, payload, delay = 200, {"text": "", "segments": []}, 0
                 time.sleep(delay)
                 raw = json.dumps(payload).encode()
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
+                try:
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass                # the client gave up (timeout test)
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.server.daemon_threads = True
@@ -384,6 +388,189 @@ class TranscriptFilesTests(unittest.TestCase):
                          "2026-12-02_140300_etc_pass_wd")
         self.assertEqual(transcribe.session_name(start, ""), "2026-12-02_140300_call")
         self.assertEqual(len(transcribe.session_name(start, "x" * 200)), len("2026-12-02_140300_") + 60)
+
+
+class FakeCapture:
+    """Serves queued PCM; b"" (or close) ends it, like ffmpeg exiting."""
+
+    def __init__(self, sources=None):
+        self.sources = sources
+        self.q = queue.Queue()
+        self.closed = False
+
+    def feed(self, pcm, chunk=3200, pace=0.0):
+        def run():
+            for i in range(0, len(pcm), chunk):
+                self.q.put(pcm[i:i + chunk])
+                if pace:
+                    time.sleep(pace)
+        if pace:
+            threading.Thread(target=run, daemon=True).start()
+        else:
+            run()
+
+    def end(self):
+        self.q.put(b"")
+
+    def read(self, n):
+        data = self.q.get()
+        if not data:
+            self.q.put(b"")
+        return data
+
+    def alive(self):
+        return not self.closed
+
+    def close(self):
+        self.closed = True
+        self.q.put(b"")
+
+
+class FakeStt:
+    """respond(pcm, n) -> result dict, or raise. Records every call."""
+
+    def __init__(self, respond=None, delay=0.0):
+        self.respond = respond or (lambda pcm, n: said(f"text {n}"))
+        self.delay = delay
+        self.calls = []
+        self.warms = 0
+        self.lock = threading.Lock()
+
+    def transcribe(self, pcm, language):
+        with self.lock:
+            n = len(self.calls)
+            self.calls.append((len(pcm), language))
+        time.sleep(self.delay)
+        return self.respond(pcm, n)
+
+    def warm(self):
+        self.warms += 1
+
+
+T0 = datetime(2026, 12, 2, 14, 3, 0, tzinfo=timezone(timedelta(hours=-5)))
+
+
+def wait_for(cond, timeout=5.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if cond():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+class SideTests(unittest.TestCase):
+    def make(self, stt=None, speaker="me"):
+        self.events = []
+        self.cap = FakeCapture()
+        self.stt = stt or FakeStt()
+        counter = iter(range(1, 10**6))
+        side = transcribe.Side(speaker, self.cap, self.stt, self.events.append,
+                               lambda: next(counter), None, T0)
+        self.addCleanup(side.stop)
+        return side
+
+    def kinds(self):
+        return [e["type"] for e in self.events]
+
+    def test_capture_argv_single_and_mixed(self):
+        self.assertEqual(transcribe.capture_argv(["mic1"]),
+                         ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
+                          "-f", "pulse", "-fragment_size", "1280", "-i", "mic1",
+                          "-ac", "1", "-ar", "16000", "-f", "s16le", "-"])
+        self.assertEqual(transcribe.capture_argv(["a.monitor", "b.monitor"]),
+                         ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
+                          "-f", "pulse", "-fragment_size", "1280", "-i", "a.monitor",
+                          "-f", "pulse", "-fragment_size", "1280", "-i", "b.monitor",
+                          "-filter_complex",
+                          "amix=inputs=2:duration=longest:dropout_transition=0:normalize=0",
+                          "-ac", "1", "-ar", "16000", "-f", "s16le", "-"])
+
+    def test_phrase_becomes_draft_then_line(self):
+        side = self.make()
+        side.start()
+        self.cap.feed(silence(0.5) + tone(2.5) + silence(1), pace=0.02)
+        self.assertTrue(wait_for(lambda: "line" in self.kinds()))
+        drafts = [e for e in self.events if e["type"] == "draft"]
+        line = [e for e in self.events if e["type"] == "line"][0]
+        self.assertGreaterEqual(len(drafts), 1)
+        self.assertEqual(drafts[0]["id"], line["id"])
+        self.assertEqual(line["speaker"], "me")
+        self.assertLess(line["start"], line["end"])
+        self.assertEqual(datetime.fromisoformat(line["start"]).utcoffset(), timedelta(hours=-5))
+        self.assertTrue(line["start"].startswith("2026-12-02T14:03:00.2"))   # 0.5 s - 0.3 s pre-roll
+
+    def test_empty_result_drops_shown_draft(self):
+        stt = FakeStt(lambda pcm, n: said("partial") if pcm != self.final_pcm else said(""))
+        self.final_pcm = None
+        pcm = silence(0.5) + tone(2.5) + silence(1)
+        det = transcribe.PhraseDetector()
+        for f in frames(pcm):
+            for p in det.push(f):
+                if p.kind == "final":
+                    self.final_pcm = p.pcm
+        side = self.make(stt)
+        side.start()
+        self.cap.feed(pcm, pace=0.02)
+        self.assertTrue(wait_for(lambda: "drop" in self.kinds()))
+        self.assertNotIn("line", self.kinds())
+        drop = [e for e in self.events if e["type"] == "drop"][0]
+        self.assertIn(drop["id"], [e["id"] for e in self.events if e["type"] == "draft"])
+
+    def test_slow_recogniser_drops_old_finals(self):
+        with mock.patch.object(transcribe, "FINAL_MAX_WAIT_S", 1.0):
+            side = self.make(FakeStt(delay=0.6))
+            side.start()
+            self.cap.feed((tone(1.5) + silence(1)) * 3)
+            self.assertTrue(wait_for(lambda: side.pending_finals() == 0
+                                     and len(self.stt.calls) >= 2 and "gap" in self.kinds(), 8))
+        self.assertLessEqual(self.kinds().count("draft"), 1)
+        gap = [e for e in self.events if e["type"] == "gap"][0]
+        self.assertAlmostEqual(gap["seconds"], 1.5 + 0.3 + transcribe.END_SILENCE_MS / 1000, delta=0.3)
+
+    def test_stt_error_emits_status_and_continues(self):
+        def respond(pcm, n):
+            if n == 0:
+                raise transcribe.SttError("down")
+            return said("back")
+        side = self.make(FakeStt(respond))
+        side.start()
+        self.cap.feed(silence(0.5) + tone(0.8) + silence(1))
+        self.assertTrue(wait_for(lambda: "status" in self.kinds()))
+        status = [e for e in self.events if e["type"] == "status"][0]
+        self.assertEqual(status["state"], "error")
+        self.assertIn("down", status["message"])
+        self.cap.feed(tone(0.8) + silence(1))
+        self.assertTrue(wait_for(lambda: "line" in self.kinds()))
+
+    def test_eof_finalises_and_marks_dead(self):
+        side = self.make()
+        side.start()
+        self.cap.feed(silence(0.5) + tone(1.5))
+        self.cap.end()
+        self.assertTrue(wait_for(lambda: "line" in self.kinds()))
+        self.assertTrue(wait_for(lambda: not side.alive()))
+
+    def test_stop_is_quiet(self):
+        before = threading.active_count()
+        side = self.make(FakeStt(delay=0.5))
+        side.start()
+        self.cap.feed(silence(0.5) + tone(0.8) + silence(1))
+        self.assertTrue(wait_for(lambda: len(self.stt.calls) >= 1))
+        side.stop()
+        n = len(self.events)
+        time.sleep(0.8)
+        self.assertEqual(len(self.events), n)
+        self.assertTrue(wait_for(lambda: threading.active_count() <= before, 3))
+
+    def test_last_voice_and_request_time(self):
+        side = self.make()
+        self.assertIsNone(side.last_voice_s)
+        side.start()
+        self.cap.feed(silence(0.5) + tone(0.8) + silence(1))
+        self.assertTrue(wait_for(lambda: "line" in self.kinds()))
+        self.assertAlmostEqual(side.last_voice_s, 1.3, delta=0.05)
+        self.assertGreater(side.last_request_at(), 0)
 
 
 if __name__ == "__main__":

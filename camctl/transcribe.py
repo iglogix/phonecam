@@ -12,11 +12,14 @@ import math
 import os
 import queue
 import re
+import subprocess
 import threading
+import time
 import urllib.error
 import urllib.request
 import uuid
 import wave
+from datetime import timedelta
 
 RATE = 16000
 FRAME_MS = 20
@@ -380,3 +383,217 @@ class TranscriptFiles:
     def close(self):
         self._jsonl.close()
         self._txt.close()
+
+
+# ---------------------------------------------------------------- one side
+
+def capture_argv(sources):
+    """ffmpeg reading PipeWire (Pulse API) and writing 16 kHz mono s16le to stdout."""
+    argv = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin"]
+    for src in sources:
+        argv += ["-f", "pulse", "-fragment_size", "1280", "-i", src]
+    if len(sources) > 1:
+        argv += ["-filter_complex",
+                 f"amix=inputs={len(sources)}:duration=longest:dropout_transition=0:normalize=0"]
+    return argv + ["-ac", "1", "-ar", str(RATE), "-f", "s16le", "-"]
+
+
+class FfmpegCapture:
+    def __init__(self, sources, log_path):
+        self.sources = list(sources)
+        with open(log_path, "ab") as log:
+            self.proc = subprocess.Popen(capture_argv(self.sources), stdin=subprocess.DEVNULL,
+                                         stdout=subprocess.PIPE, stderr=log,
+                                         start_new_session=True)
+
+    def read(self, n):
+        try:
+            return self.proc.stdout.read(n) or b""
+        except (OSError, ValueError):
+            return b""
+
+    def alive(self):
+        return self.proc.poll() is None
+
+    def close(self):
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(2)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+        self.proc.stdout.close()
+
+
+class Side:
+    """One side of the call: audio -> phrases -> speaches -> events.
+
+    A reader thread turns audio into phrase jobs; a worker thread sends them
+    to the recogniser. Finals go first and are dropped (with a gap event) once
+    they have waited FINAL_MAX_WAIT_S; a draft is only sent when no final
+    waits, and only the newest draft is kept, so delay never builds up.
+    """
+
+    def __init__(self, speaker, capture, stt, emit, next_id, language, wall_start,
+                 clock=time.monotonic):
+        self.speaker = speaker
+        self.capture = capture
+        self.stt = stt
+        self._emit = emit
+        self._next_id = next_id
+        self.language = language
+        self.wall_start = wall_start
+        self.clock = clock
+        self._det = PhraseDetector()
+        self._cond = threading.Condition()
+        self._finals = collections.deque()      # (id, phrase, queued_at)
+        self._draft = None                      # (id, phrase)
+        self._open_id = None                    # id of the phrase being spoken
+        self._drafted = set()                   # ids with a draft shown
+        self._stopping = False
+        self._ended = False
+        self._failing = False
+        self._last_request = clock()
+        self._threads = []
+
+    # -- public
+
+    def start(self):
+        for target in (self._read, self._work):
+            t = threading.Thread(target=target, daemon=True,
+                                 name=f"transcribe-{self.speaker}-{target.__name__}")
+            t.start()
+            self._threads.append(t)
+
+    def stop(self):
+        with self._cond:
+            if self._stopping:
+                return
+            self._stopping = True
+            self._cond.notify_all()
+        self.capture.close()
+        for t in self._threads:
+            if t is not threading.current_thread():
+                t.join(2)
+
+    def alive(self):
+        return not self._ended
+
+    def pending_finals(self):
+        with self._cond:
+            return len(self._finals)
+
+    def last_request_at(self):
+        return self._last_request
+
+    @property
+    def last_voice_s(self):
+        return self._det.last_voice_s
+
+    # -- reader
+
+    def _read(self):
+        buf = b""
+        while not self._stopping:
+            data = self.capture.read(FRAME_BYTES * 5)
+            if not data:
+                break
+            buf += data
+            while len(buf) >= FRAME_BYTES:
+                frame, buf = buf[:FRAME_BYTES], buf[FRAME_BYTES:]
+                self._queue(self._det.push(frame))
+        if not self._stopping:
+            self._queue(self._det.flush())
+        with self._cond:
+            self._ended = True
+            self._cond.notify_all()
+
+    def _queue(self, phrases):
+        if not phrases:
+            return
+        with self._cond:
+            for p in phrases:
+                if self._open_id is None:
+                    self._open_id = self._next_id()
+                if p.kind == "draft":
+                    self._draft = (self._open_id, p)
+                else:
+                    self._finals.append((self._open_id, p, self.clock()))
+                    if self._draft and self._draft[0] == self._open_id:
+                        self._draft = None
+                    self._open_id = None
+            self._cond.notify_all()
+
+    # -- worker
+
+    def _next_job(self):
+        """("final"|"draft"|"gap", id, phrase), or None when finished."""
+        with self._cond:
+            while True:
+                if self._stopping:
+                    return None
+                if self._finals:
+                    pid, phrase, queued = self._finals.popleft()
+                    if self.clock() - queued > FINAL_MAX_WAIT_S:
+                        return ("gap", pid, phrase)
+                    return ("final", pid, phrase)
+                if self._draft:
+                    pid, phrase = self._draft
+                    self._draft = None
+                    return ("draft", pid, phrase)
+                if self._ended:
+                    return None
+                self._cond.wait()
+
+    def _work(self):
+        while True:
+            job = self._next_job()
+            if job is None:
+                return
+            kind, pid, phrase = job
+            if kind == "gap":
+                self._publish({"type": "gap", "seconds": round(phrase.end_s - phrase.start_s, 2),
+                               **self._times(phrase)})
+                if pid in self._drafted:
+                    self._publish({"type": "drop", "id": pid})
+                continue
+            self._last_request = self.clock()
+            try:
+                result = self.stt.transcribe(phrase.pcm, self.language)
+            except SttError as e:
+                if not self._failing:
+                    self._failing = True
+                    self._publish({"type": "status", "state": "error", "message": str(e)})
+                if kind == "final":
+                    self._publish({"type": "gap",
+                                   "seconds": round(phrase.end_s - phrase.start_s, 2),
+                                   **self._times(phrase)})
+                continue
+            if self._failing:
+                self._failing = False
+                self._publish({"type": "status", "state": "live"})
+            text = clean_text(result)
+            lang = result.get("language")
+            if kind == "draft":
+                if text:
+                    self._drafted.add(pid)
+                    self._publish({"type": "draft", "id": pid, "text": text, "lang": lang,
+                                   **self._times(phrase)})
+            elif text:
+                self._publish({"type": "line", "id": pid, "text": text, "lang": lang,
+                               **self._times(phrase)})
+            elif pid in self._drafted:
+                self._publish({"type": "drop", "id": pid})
+
+    def _times(self, phrase):
+        start = self.wall_start + timedelta(seconds=phrase.start_s)
+        end = self.wall_start + timedelta(seconds=phrase.end_s)
+        return {"start": start.isoformat(timespec="milliseconds"),
+                "end": end.isoformat(timespec="milliseconds")}
+
+    def _publish(self, event):
+        with self._cond:
+            if self._stopping:
+                return
+            self._emit({"speaker": self.speaker, **event})
