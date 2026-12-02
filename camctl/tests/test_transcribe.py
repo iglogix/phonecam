@@ -7,7 +7,9 @@ import json
 import math
 import os
 import queue
+import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
@@ -368,12 +370,36 @@ class TranscriptFilesTests(unittest.TestCase):
         self.assertEqual(txt[0], "14:03:12  Them  Can you walk me through it?")
         self.assertEqual(txt[1], "14:03:19  Me    Yes.")
         self.assertIn("gap: 4 s of audio skipped", txt[2])
-        self.assertEqual(os.path.realpath(os.path.join(self.dir.name, "current.transcript.txt")),
-                         os.path.realpath(base + ".txt"))
+        current = os.path.join(self.dir.name, "current.transcript.txt")
+        # A second name for the same file, not a symlink: uutils tail -f (Ubuntu
+        # 25.10's default tail) never sees appends made through a symlink.
+        self.assertFalse(os.path.islink(current))
+        self.assertTrue(os.path.samefile(current, base + ".txt"))
         second = transcribe.TranscriptFiles(self.dir.name, "2026-12-02_150000_next")
         second.close()
-        self.assertTrue(os.path.realpath(os.path.join(self.dir.name, "current.transcript.jsonl"))
-                        .endswith("2026-12-02_150000_next.transcript.jsonl"))
+        self.assertTrue(os.path.samefile(
+            os.path.join(self.dir.name, "current.transcript.jsonl"),
+            os.path.join(self.dir.name, "2026-12-02_150000_next.transcript.jsonl")))
+        self.assertTrue(os.path.exists(base + ".jsonl"))     # the old session's file stays
+
+    @unittest.skipUnless(shutil.which("tail"), "no tail")
+    def test_tail_f_on_current_sees_new_lines(self):
+        """What an agent runs. uutils tail (Ubuntu 25.10's default) only sees
+        appends made through the very name it follows."""
+        files = transcribe.TranscriptFiles(self.dir.name, "S")
+        self.addCleanup(files.close)
+        files.write(ev("line", text="before"))
+        tail = subprocess.Popen(["tail", "-n", "+1", "-f", "current.transcript.txt"],
+                                cwd=self.dir.name, stdout=subprocess.PIPE, text=True)
+        time.sleep(0.5)
+        for i in range(3):
+            files.write(ev("line", text=f"after {i}"))
+            time.sleep(0.2)
+        time.sleep(1)
+        tail.terminate()
+        out = tail.communicate()[0]
+        self.assertIn("before", out)
+        self.assertEqual(sum(1 for line in out.splitlines() if "after" in line), 3, out)
 
     def test_lines_are_flushed_as_written(self):
         files = transcribe.TranscriptFiles(self.dir.name, "S")

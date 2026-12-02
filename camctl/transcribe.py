@@ -352,20 +352,27 @@ def session_name(started, name):
 
 
 class TranscriptFiles:
-    """<session>.transcript.jsonl and .txt, plus current.transcript.* links."""
+    """<session>.transcript.jsonl and .txt, plus current.transcript.* (same files)."""
 
     def __init__(self, folder, session):
         os.makedirs(folder, exist_ok=True)
-        base = os.path.join(folder, session + ".transcript")
-        self._jsonl = open(base + ".jsonl", "a", encoding="utf-8")
-        self._txt = open(base + ".txt", "a", encoding="utf-8")
+        # current.transcript.* and <session>.transcript.* are two names for
+        # the same file (a hard link), and lines are written through the
+        # current.* name: uutils `tail -f` (Ubuntu 25.10's default tail) only
+        # sees appends made through the very name it follows. The current.*
+        # names are swapped atomically at each session start.
+        handles = []
         for ext in ("jsonl", "txt"):
-            link = os.path.join(folder, "current.transcript." + ext)
-            tmp = link + ".new"
+            own = os.path.join(folder, f"{session}.transcript.{ext}")
+            current = os.path.join(folder, f"current.transcript.{ext}")
+            open(own, "a").close()
+            tmp = current + ".new"
             if os.path.lexists(tmp):
                 os.remove(tmp)
-            os.symlink(os.path.basename(base + "." + ext), tmp)
-            os.replace(tmp, link)
+            os.link(own, tmp)
+            os.replace(tmp, current)
+            handles.append(open(current, "a", encoding="utf-8"))
+        self._jsonl, self._txt = handles
 
     def write(self, event):
         kind = event.get("type")
