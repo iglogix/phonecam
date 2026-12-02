@@ -459,13 +459,24 @@ $("txBtn").onclick = async () => {
   btn.disabled = false; render();
 };
 
-new EventSource("/api/transcript/stream").onmessage = m => txApply(JSON.parse(m.data));
+// The browser reconnects the feed by itself after a dropped connection, but
+// gives up for good on some failures; then reopen it (the server replays the
+// current session, so the list is rebuilt rather than duplicated).
+let txFeed = null;
+function txConnect() {
+  if (txFeed && txFeed.readyState !== EventSource.CLOSED) return;
+  if (txFeed) tx.session = null;
+  txFeed = new EventSource("/api/transcript/stream");
+  txFeed.onmessage = m => txApply(JSON.parse(m.data));
+}
+txConnect();
 
 async function poll() {
   if (!busy) {
     try {
       const fresh = await api("/api/state");
       if (!busy) { state = fresh; render(); }
+      txConnect();
       if (state.stream.running && !preview && Date.now() - lastPreviewTry > 3000) openPreview(false);
       if (!state.stream.running && preview) { closePreview(); render(); }
     } catch (e) {
