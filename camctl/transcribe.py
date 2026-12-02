@@ -6,7 +6,13 @@ little-endian, in frames of 20 ms.
 """
 import array
 import collections
+import io
+import json
 import math
+import urllib.error
+import urllib.request
+import uuid
+import wave
 
 RATE = 16000
 FRAME_MS = 20
@@ -30,6 +36,7 @@ FINAL_MAX_WAIT_S = 5
 SOURCES_EVERY_S = 3
 KEEPWARM_S = 240
 SILENT_SIDE_WARN_S = 60
+NO_SPEECH_MAX = 0.6        # a segment above this is probably not speech
 REPLAY_EVENTS = 2000
 SSE_KEEPALIVE_S = 15
 
@@ -159,3 +166,82 @@ class PhraseDetector:
         else:
             self._phrase = None
         return out
+
+
+# ------------------------------------------------------- speech recogniser
+
+# Whisper invents these during silence or music; never show them.
+# Only subtitle/video sign-offs: "Thank you." or "Bye." are real call speech.
+SILENCE_PHRASES = {
+    "thanks for watching!", "thanks for watching.", "thank you for watching.",
+    "thank you for watching!", "thank you for watching", "please subscribe.",
+    "subscribe to the channel.",
+    "продолжение следует...", "продолжение следует…", "продолжение следует",
+    "спасибо за внимание.", "спасибо за просмотр!", "спасибо за просмотр.",
+    "субтитры сделал dimatorzok", "субтитры создавал dimatorzok",
+    "редактор субтитров а.семкин корректор а.егорова",
+}
+
+
+def wav_bytes(pcm):
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(RATE)
+        w.writeframes(pcm)
+    return buf.getvalue()
+
+
+def clean_text(result):
+    """The text worth showing from a verbose_json result, or None."""
+    text = (result.get("text") or "").strip()
+    if not text or text.lower() in SILENCE_PHRASES:
+        return None
+    segments = result.get("segments") or []
+    if segments and all((s.get("no_speech_prob") or 0) > NO_SPEECH_MAX for s in segments):
+        return None
+    return text
+
+
+class SttError(Exception):
+    pass
+
+
+class SttClient:
+    """OpenAI-style /audio/transcriptions on a speaches server."""
+
+    def __init__(self, base_url, model, timeout=15):
+        self.url = base_url.rstrip("/") + "/audio/transcriptions"
+        self.model = model
+        self.timeout = timeout
+
+    def transcribe(self, pcm, language):
+        fields = {"model": self.model, "response_format": "verbose_json",
+                  "vad_filter": "true", "temperature": "0"}
+        if language:
+            fields["language"] = language
+        boundary = uuid.uuid4().hex
+        parts = []
+        for name, value in fields.items():
+            parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"'
+                         f"\r\n\r\n{value}\r\n".encode())
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; '
+                     f'filename="audio.wav"\r\nContent-Type: audio/wav\r\n\r\n'.encode()
+                     + wav_bytes(pcm) + b"\r\n")
+        parts.append(f"--{boundary}--\r\n".encode())
+        req = urllib.request.Request(
+            self.url, data=b"".join(parts), method="POST",
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                return json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            raise SttError(f"the speech recogniser answered {e.code}") from e
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            reason = getattr(e, "reason", e)
+            raise SttError(f"the speech recogniser is unreachable ({reason})") from e
+
+    def warm(self):
+        """Load the model (speaches unloads it after 5 idle minutes)."""
+        self.transcribe(b"\0\0" * RATE, None)
