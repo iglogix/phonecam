@@ -7,6 +7,7 @@ little-endian, in frames of 20 ms.
 import array
 import collections
 import io
+import itertools
 import json
 import math
 import os
@@ -19,7 +20,7 @@ import urllib.error
 import urllib.request
 import uuid
 import wave
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 RATE = 16000
 FRAME_MS = 20
@@ -244,6 +245,7 @@ class SttClient:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 return json.loads(resp.read())
         except urllib.error.HTTPError as e:
+            e.close()
             raise SttError(f"the speech recogniser answered {e.code}") from e
         except (urllib.error.URLError, OSError, ValueError) as e:
             reason = getattr(e, "reason", e)
@@ -597,3 +599,192 @@ class Side:
             if self._stopping:
                 return
             self._emit({"speaker": self.speaker, **event})
+
+
+# ----------------------------------------------------------------- session
+
+def _local_now():
+    return datetime.now().astimezone()
+
+
+class Session:
+    """One live-text session: both sides, files, warnings, keep-warm.
+
+    sources() -> {"mic": str, "outputs": [str]}; open_capture(list) -> capture.
+    camctl calls tick() every SOURCES_EVERY_S seconds.
+    """
+
+    SPEAKERS = ("me", "them")
+
+    def __init__(self, name, language, sources, open_capture, stt, hub, folder,
+                 clock=time.monotonic, now=_local_now):
+        self.name = name or ""
+        self.language = language
+        self._sources = sources
+        self._open_capture = open_capture
+        self.stt = stt
+        self.hub = hub
+        self.folder = folder
+        self.clock = clock
+        self.now = now
+        self._lock = threading.RLock()
+        self._ids = itertools.count(1)
+        self._sides = {}             # speaker -> Side
+        self._side_srcs = {}         # speaker -> [sources]
+        self._side_started = {}      # speaker -> clock() when the side started
+        self._running = False
+        self._files = None
+        self.session = None
+        self.started = None
+        self._loading = False
+        self._warming = False
+        self._warm_failed = False
+        self._last_warm = clock()
+        self._error = None
+        self._warning = None
+
+    # -- public
+
+    def start(self):
+        with self._lock:
+            started = self.now()
+            self.started = started.isoformat(timespec="seconds")
+            self.session = session_name(started, self.name)
+            self.hub.begin_session(self.session)
+            self._files = TranscriptFiles(self.folder, self.session)
+            self._running = True
+            self._loading = True
+            self._emit({"type": "status", "state": "loading", "message": "loading the speech model…"})
+            self._follow_sources(initial=True)
+        self._warm()
+
+    def stop(self):
+        with self._lock:
+            if not self._running:
+                return
+            self._running = False
+            sides = list(self._sides.values())
+        for side in sides:
+            side.stop()
+        with self._lock:
+            self._publish({"type": "status", "state": "stopped", "session": self.session})
+            self._files.close()
+
+    def tick(self):
+        with self._lock:
+            if not self._running:
+                return
+            if self._warm_failed and not self._warming:
+                self._warm()
+            self._follow_sources()
+            self._check_silence()
+            busy = max([self._last_warm] + [s.last_request_at() for s in self._sides.values()])
+            if self.clock() - busy >= KEEPWARM_S and not self._warming:
+                self._warm()
+
+    def state(self):
+        with self._lock:
+            return {"running": self._running, "session": self.session, "name": self.name,
+                    "language": self.language or "auto", "started": self.started,
+                    "loading": self._loading, "error": self._error, "warning": self._warning}
+
+    # -- internals
+
+    def _emit(self, event):
+        """From the sides (any thread) and from here."""
+        with self._lock:
+            if not self._running:
+                return
+            self._publish({**event, "session": self.session})
+
+    def _publish(self, event):
+        self.hub.publish(event)
+        self._files.write(event)
+
+    def _warm(self):
+        self._warming = True
+        self._last_warm = self.clock()
+
+        def run():
+            try:
+                self.stt.warm()
+                error = None
+            except SttError as e:
+                error = str(e)
+            with self._lock:
+                self._warming = False
+                self._last_warm = self.clock()
+                self._warm_failed = error is not None
+                was_loading = self._loading
+                self._loading = False
+                if error:
+                    self._error = error
+                    self._emit({"type": "status", "state": "error", "message": error})
+                elif was_loading or self._error:
+                    self._error = None
+                    self._emit({"type": "status", "state": "live"})
+        threading.Thread(target=run, daemon=True, name="transcribe-warm").start()
+
+    def _follow_sources(self, initial=False):
+        try:
+            srcs = self._sources()
+        except Exception as e:                    # callrec failed: no devices
+            self._error = f"no audio devices: {e}"
+            if initial:
+                self._emit({"type": "status", "state": "error", "message": self._error})
+            return
+        wanted = {"me": [srcs["mic"]], "them": list(srcs["outputs"])}
+        for speaker in self.SPEAKERS:
+            side = self._sides.get(speaker)
+            if side is None:
+                self._start_side(speaker, wanted[speaker])
+            elif wanted[speaker] != self._side_srcs[speaker]:
+                side.stop()
+                self._start_side(speaker, wanted[speaker])
+                label = "Me" if speaker == "me" else "Them"
+                self._emit({"type": "status", "state": "device", "speaker": speaker,
+                            "message": f"{label} now hears {', '.join(wanted[speaker])}"})
+            elif not side.alive() and side.pending_finals() == 0:
+                side.stop()
+                self._start_side(speaker, wanted[speaker])
+                self._emit({"type": "status", "state": "device", "speaker": speaker,
+                            "message": "audio capture restarted"})
+
+    def _start_side(self, speaker, srcs):
+        try:
+            capture = self._open_capture(srcs)
+        except OSError as e:
+            self._error = f"cannot capture audio: {e}"
+            self._sides.pop(speaker, None)
+            return
+        side = Side(speaker, capture, self.stt, self._emit, lambda: next(self._ids),
+                    self.language, self.now(), self.clock)
+        self._sides[speaker] = side
+        self._side_srcs[speaker] = list(srcs)
+        self._side_started[speaker] = self.clock()
+        side.start()
+
+    def _voice_at(self, speaker):
+        """clock() time of the side's last speech, else when it started."""
+        side = self._sides.get(speaker)
+        if side is None:
+            return None, None
+        start = self._side_started[speaker]
+        heard = side.last_voice_s
+        return (start + heard if heard is not None else None), start
+
+    def _check_silence(self):
+        warning = None
+        for speaker, other in (("me", "them"), ("them", "me")):
+            heard, start = self._voice_at(speaker)
+            other_heard, _ = self._voice_at(other)
+            if start is None or other_heard is None:
+                continue
+            last = heard if heard is not None else start
+            if self.clock() - last >= SILENT_SIDE_WARN_S and other_heard > last:
+                warning = ("No sound from your microphone for a minute: muted?" if speaker == "me"
+                           else "No sound from the call for a minute.")
+                break
+        if warning != self._warning:
+            self._warning = warning
+            self._emit({"type": "status", "state": "warning", "message": warning})

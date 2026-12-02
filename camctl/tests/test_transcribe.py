@@ -573,5 +573,165 @@ class SideTests(unittest.TestCase):
         self.assertGreater(side.last_request_at(), 0)
 
 
+class SessionTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.srcs = {"mic": "mic1", "outputs": ["out1.monitor", "out2.monitor"]}
+        self.captures = []
+        self.hub = transcribe.Hub()
+        self.sub = self.hub.subscribe(None)
+        self.addCleanup(self.sub.close)
+        self.events = []
+        self.now = [1000.0]
+
+    def open_capture(self, sources):
+        cap = FakeCapture(list(sources))
+        self.captures.append(cap)
+        return cap
+
+    def cap(self, sources):
+        return [c for c in self.captures if c.sources == sources][-1]
+
+    def make(self, stt=None, name="acme"):
+        self.stt = stt or FakeStt()
+        s = transcribe.Session(name, None, lambda: dict(self.srcs), self.open_capture, self.stt,
+                               self.hub, self.dir.name, clock=lambda: self.now[0],
+                               now=lambda: T0)
+        self.addCleanup(s.stop)
+        return s
+
+    def drain(self):
+        while True:
+            item = self.sub.get(0.01)
+            if item is None:
+                return [e["type"] for e in self.events]
+            self.events.append(item[1])
+
+    def seen(self, cond, timeout=5.0):
+        return wait_for(lambda: (self.drain(), cond())[1], timeout)
+
+    def of(self, kind):
+        return [e for e in self.events if e["type"] == kind]
+
+    def test_start_loads_model_then_live(self):
+        gate = threading.Event()
+        stt = FakeStt()
+        stt.warm = lambda: gate.wait(5)
+        s = self.make(stt)
+        s.start()
+        st = s.state()
+        self.assertTrue(st["running"])
+        self.assertTrue(st["loading"])
+        self.assertEqual(st["session"], "2026-12-02_140300_acme")
+        gate.set()
+        self.assertTrue(self.seen(lambda: any(e.get("state") == "live" for e in self.of("status"))))
+        self.assertFalse(s.state()["loading"])
+        self.assertEqual([c.sources for c in self.captures], [["mic1"], ["out1.monitor", "out2.monitor"]])
+
+    def test_speaches_down_at_start(self):
+        stt = FakeStt()
+        calls = []
+
+        def warm():
+            calls.append(1)
+            if len(calls) == 1:
+                raise transcribe.SttError("the speech recogniser is unreachable (refused)")
+        stt.warm = warm
+        s = self.make(stt)
+        s.start()
+        self.assertTrue(wait_for(lambda: s.state()["error"]))
+        self.assertIn("unreachable", s.state()["error"])
+        s.tick()
+        self.assertTrue(wait_for(lambda: s.state()["error"] is None))
+        self.assertEqual(len(calls), 2)
+
+    def test_lines_from_both_sides_carry_session_and_reach_files(self):
+        s = self.make()
+        s.start()
+        self.cap(["mic1"]).feed(silence(0.3) + tone(0.8) + silence(1))
+        self.cap(["out1.monitor", "out2.monitor"]).feed(silence(0.3) + tone(0.8) + silence(1))
+        self.assertTrue(self.seen(lambda: len(self.of("line")) == 2))
+        lines = self.of("line")
+        self.assertEqual(sorted(e["speaker"] for e in lines), ["me", "them"])
+        self.assertEqual({e["session"] for e in lines}, {"2026-12-02_140300_acme"})
+        self.assertEqual(len({e["id"] for e in lines}), 2)
+        s.stop()
+        with open(os.path.join(self.dir.name, "2026-12-02_140300_acme.transcript.jsonl")) as f:
+            self.assertEqual(len(f.read().splitlines()), 2)
+
+    def test_source_change_restarts_only_that_side(self):
+        s = self.make()
+        s.start()
+        self.srcs["mic"] = "headset_mic"
+        s.tick()
+        self.assertEqual([c.sources for c in self.captures],
+                         [["mic1"], ["out1.monitor", "out2.monitor"], ["headset_mic"]])
+        self.assertTrue(self.cap(["mic1"]).closed)
+        self.assertFalse(self.cap(["out1.monitor", "out2.monitor"]).closed)
+        self.assertTrue(self.seen(lambda: any("headset_mic" in (e.get("message") or "")
+                                              for e in self.of("status"))))
+        s.tick()
+        self.assertEqual(len(self.captures), 3)
+
+    def test_dead_capture_restarted_on_tick(self):
+        s = self.make()
+        s.start()
+        mic = self.cap(["mic1"])
+        mic.feed(silence(0.3) + tone(1.0))
+        mic.end()
+        self.assertTrue(self.seen(lambda: len(self.of("line")) == 1))
+        self.assertTrue(wait_for(lambda: not s._sides["me"].alive()))
+        s.tick()
+        self.assertEqual(len([c for c in self.captures if c.sources == ["mic1"]]), 2)
+        self.assertTrue(self.seen(lambda: any("restarted" in (e.get("message") or "")
+                                              for e in self.of("status"))))
+
+    def test_silent_side_warning(self):
+        s = self.make()
+        s.start()
+        self.cap(["out1.monitor", "out2.monitor"]).feed(silence(0.3) + tone(0.8) + silence(1))
+        self.assertTrue(self.seen(lambda: len(self.of("line")) == 1))
+        self.now[0] += 61
+        s.tick()
+        s.tick()
+        self.assertIn("microphone", s.state()["warning"])
+        self.drain()
+        self.assertEqual(len([e for e in self.of("status") if e.get("state") == "warning"]), 1)
+
+    def test_no_warning_when_both_silent(self):
+        s = self.make()
+        s.start()
+        self.now[0] += 120
+        s.tick()
+        self.assertIsNone(s.state()["warning"])
+
+    def test_keepwarm(self):
+        s = self.make()
+        s.start()
+        self.assertTrue(wait_for(lambda: self.stt.warms == 1))
+        self.now[0] += 241
+        s.tick()
+        self.assertTrue(wait_for(lambda: self.stt.warms == 2))
+        s.tick()
+        time.sleep(0.1)
+        self.assertEqual(self.stt.warms, 2)
+
+    def test_stop_while_request_in_flight(self):
+        before = threading.active_count()
+        s = self.make(FakeStt(delay=0.5))
+        s.start()
+        self.cap(["mic1"]).feed(silence(0.3) + tone(0.8) + silence(1))
+        self.assertTrue(wait_for(lambda: len(self.stt.calls) >= 1))
+        s.stop()
+        time.sleep(0.8)
+        self.drain()
+        kinds = [e["type"] for e in self.events]
+        self.assertEqual(kinds[-1], "status")
+        self.assertEqual(self.events[-1]["state"], "stopped")
+        self.assertFalse(s.state()["running"])
+        self.assertTrue(wait_for(lambda: threading.active_count() <= before, 3))
+
+
 if __name__ == "__main__":
     unittest.main()
