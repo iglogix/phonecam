@@ -10,6 +10,7 @@
 #   callrec status     say whether it is recording
 #   callrec start [name] | callrec stop     explicit forms
 #   callrec info       machine-readable state (key=value lines, used by camctl)
+#   callrec sources    the mic and output devices a recording would use (camctl)
 #
 # Recording runs in the background; the terminal can be closed.
 # Files go to ~/Recordings/calls (override: CALLREC_DIR).
@@ -75,6 +76,25 @@ pick_mic() {
   return 0
 }
 
+# Sets the array `sinks`: every output device. phone_mic_feed is the Phone
+# Mic's internal input, not something heard.
+sinks() {
+  mapfile -t sinks < <(nodes Audio/Sink | cut -f1 | grep -vx phone_mic_feed || true)
+  if (( ${#sinks[@]} == 0 )); then
+    echo "No output devices found (is PipeWire running?)." >&2; return 1
+  fi
+}
+
+# What a recording started now would hear, one per line (used by camctl's
+# live text): "mic<TAB><source>", then "output<TAB><sink>.monitor" lines.
+sources() {
+  local mic mic_label mic_muted s
+  sinks || return 1
+  pick_mic
+  printf 'mic\t%s\n' "$mic"
+  for s in "${sinks[@]}"; do printf 'output\t%s.monitor\n' "$s"; done
+}
+
 info() {
   local mic mic_label mic_muted
   pick_mic
@@ -97,11 +117,7 @@ start() {
   mkdir -p "$OUT_DIR"
   out="$OUT_DIR/$(date +%F_%H%M%S)_${name// /_}.mp3"
 
-  # phone_mic_feed is the Phone Mic's internal input, not something heard.
-  mapfile -t sinks < <(nodes Audio/Sink | cut -f1 | grep -vx phone_mic_feed)
-  if (( ${#sinks[@]} == 0 )); then
-    echo "No output devices found (is PipeWire running?)." >&2; return 1
-  fi
+  sinks || return 1
 
   pick_mic
   if [[ "$mic_muted" == yes ]]; then
@@ -157,6 +173,7 @@ case "${1:-toggle}" in
   start)  start "${2:-}" ;;
   stop)   stop ;;
   info)   info ;;
+  sources) sources ;;
   status) if running; then echo "Recording to $(cat "$OUT_FILE")"; else echo "Not recording."; fi ;;
-  *) echo "usage: callrec [start [name] | stop | status | info]" >&2; exit 2 ;;
+  *) echo "usage: callrec [start [name] | stop | status | info | sources]" >&2; exit 2 ;;
 esac
