@@ -74,6 +74,20 @@
   ul.recs .meta { color: var(--muted); font-size: 12px; margin-bottom: 6px; }
   ul.recs audio { width: 100%; height: 34px; }
   .empty { color: var(--muted); font-size: 13px; }
+  .live { margin-top: 18px; }
+  .live .row { margin-bottom: 10px; }
+  .live select { padding: 8px 10px; }
+  .txstatus { color: var(--muted); font-size: 13px; }
+  .txstatus.on { color: var(--accent); font-weight: 600; }
+  .txlist { height: 340px; overflow-y: auto; border-top: 1px solid var(--line); padding-top: 8px;
+            font-size: 14px; overscroll-behavior: contain; }
+  .tx { display: grid; grid-template-columns: 62px 42px minmax(0, 1fr); gap: 8px; padding: 3px 0; }
+  .tx time { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; padding-top: 2px; }
+  .tx .who { font-weight: 650; }
+  .tx .who.me { color: var(--accent); }
+  .tx .text { overflow-wrap: anywhere; }
+  .tx.draft .text { color: var(--muted); font-style: italic; }
+  .tx.gap .text { color: var(--muted); font-size: 12px; }
   [hidden] { display: none !important; }
 </style>
 </head>
@@ -92,6 +106,27 @@
     </div>
     <p class="under">This is what Teams sees. In Teams, choose the camera named <b>Phone Camera</b>.
       After a change, turn the camera off and on in Teams if its picture freezes.</p>
+
+    <section class="card live">
+      <h2>Live text</h2>
+      <div class="row">
+        <button id="txBtn" class="primary">Start live text</button>
+        <select id="txLang" aria-label="Language">
+          <option value="auto">Any language</option><option value="en">English</option>
+          <option value="ru">Russian</option><option value="uk">Ukrainian</option>
+          <option value="de">German</option><option value="fr">French</option>
+          <option value="es">Spanish</option><option value="it">Italian</option>
+          <option value="pl">Polish</option><option value="pt">Portuguese</option>
+        </select>
+        <input id="txName" type="text" maxlength="60" placeholder="optional name" aria-label="Name">
+        <span id="txStatus" class="txstatus"></span>
+      </div>
+      <div id="txNote" class="note" hidden></div>
+      <div id="txList" class="txlist" role="log" aria-live="polite"></div>
+      <p class="under">Me is your microphone, Them is everything the computer plays.
+        Other programs can read the text: <code>~/Recordings/calls/current.transcript.txt</code>
+        or <code>curl -sN http://127.0.0.1:8787/api/transcript/stream</code>.</p>
+    </section>
   </section>
 
   <div class="side">
@@ -178,6 +213,7 @@ const active = s => s.running || s.reconnecting || s.waiting;
 
 function render() {
   if (!state) return;
+  renderTx();
   const ready = phones(), s = state.stream, r = state.recorder;
 
   // phone pill and selector
@@ -351,6 +387,79 @@ $("recBtn").onclick = async () => {
   } catch (e) { show($("recErr"), e.message); }
   btn.disabled = false; render();
 };
+
+// ---- live text
+const tx = { session: null, rows: new Map() };
+
+function txScroll(fn) {
+  const list = $("txList");
+  const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
+  fn(list);
+  if (atBottom) list.scrollTop = list.scrollHeight;
+}
+
+function txRow(time, who, text, cls) {
+  const row = document.createElement("div");
+  row.className = "tx " + cls;
+  const t = document.createElement("time"); t.textContent = time;
+  const w = document.createElement("span"); w.className = "who " + (who === "Me" ? "me" : "");
+  w.textContent = who;
+  const x = document.createElement("span"); x.className = "text"; x.textContent = text;
+  row.append(t, w, x);
+  return row;
+}
+
+function txApply(e) {
+  if (e.session && e.session !== tx.session) {
+    tx.session = e.session; tx.rows.clear(); $("txList").replaceChildren();
+  }
+  const time = (e.start || "").slice(11, 19), who = e.speaker === "me" ? "Me" : "Them";
+  if (e.type === "draft" || e.type === "line") {
+    txScroll(list => {
+      let row = tx.rows.get(e.id);
+      if (!row) { row = txRow(time, who, "", ""); tx.rows.set(e.id, row); list.append(row); }
+      row.className = "tx" + (e.type === "draft" ? " draft" : "");
+      row.querySelector(".text").textContent = e.text;
+    });
+  } else if (e.type === "drop") {
+    const row = tx.rows.get(e.id);
+    if (row) { row.remove(); tx.rows.delete(e.id); }
+  } else if (e.type === "gap") {
+    txScroll(list => list.append(txRow(time, who, `${Math.round(e.seconds)} s skipped (the recogniser fell behind)`, "gap")));
+  } else if (e.type === "status" && e.message && e.state !== "loading") {
+    $("txStatus").textContent = e.message;
+  }
+}
+
+function renderTx() {
+  const t = state.transcript || { running: false };
+  const btn = $("txBtn");
+  btn.textContent = t.running ? "Stop live text" : "Start live text";
+  btn.className = t.running ? "" : "primary";
+  $("txLang").disabled = $("txName").disabled = !!t.running;
+  if (t.running && document.activeElement !== $("txLang")) $("txLang").value = t.language || "auto";
+  const st = $("txStatus");
+  if (!t.running) { st.textContent = t.session ? "Stopped." : ""; st.className = "txstatus"; }
+  else if (t.loading) { st.textContent = "Loading the speech model…"; st.className = "txstatus"; }
+  else if (!t.error) { st.textContent = "● Live"; st.className = "txstatus on"; }
+  const note = $("txNote");
+  show(note, t.running ? (t.error || t.warning || "") : "");
+  note.className = "note" + (t.error ? " err" : "");
+}
+
+$("txBtn").onclick = async () => {
+  const btn = $("txBtn"); btn.disabled = true;
+  try {
+    const running = state && state.transcript && state.transcript.running;
+    const res = await api("/api/transcript", running ? { action: "stop" }
+      : { action: "start", name: $("txName").value, language: $("txLang").value });
+    state = res.state;
+    if (!res.ok) { show($("txNote"), res.error); $("txNote").className = "note err"; }
+  } catch (e) { show($("txNote"), e.message); $("txNote").className = "note err"; }
+  btn.disabled = false; render();
+};
+
+new EventSource("/api/transcript/stream").onmessage = m => txApply(JSON.parse(m.data));
 
 async function poll() {
   if (!busy) {
