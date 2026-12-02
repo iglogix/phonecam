@@ -358,6 +358,7 @@ class App:
         self.open_capture = open_capture  # list of sources -> capture
         self.hub = transcribe.Hub()
         self.transcript = None            # the current or last transcribe.Session
+        self.tx_lock = threading.Lock()   # one start/stop at a time: no orphaned sessions
         self.sink = sink
         self.port = port          # the phone reaches us on the same port number
         self.android = {}         # serial -> Android major version (or None)
@@ -556,9 +557,15 @@ class App:
     def watch_tick(self):
         """Called every few seconds: if the stream the user started has gone
         (phone unplugged, another app took the camera), start it again.
-        Live text follows device changes from here too."""
-        if self.transcript:
-            self.transcript.tick()
+        Then live text follows device changes; it can take a few seconds, so
+        it never delays the camera."""
+        try:
+            self._camera_watch()
+        finally:
+            if self.transcript:
+                self.transcript.tick()
+
+    def _camera_watch(self):
         with self.lock:
             if self.web:
                 self._web_watch()
@@ -670,16 +677,19 @@ class App:
     def transcript_start(self, name, language):
         if self.stt is None:
             return {"ok": False, "error": "live text is not set up"}
-        self.transcript_stop()
-        self.transcript = transcribe.Session(name, language, self._audio_sources,
-                                             self.open_capture, self.stt, self.hub,
-                                             self.recordings_dir)
-        self.transcript.start()
+        with self.tx_lock:
+            if self.transcript:
+                self.transcript.stop()
+            self.transcript = transcribe.Session(name, language, self._audio_sources,
+                                                 self.open_capture, self.stt, self.hub,
+                                                 self.recordings_dir)
+            self.transcript.start()
         return {"ok": True}
 
     def transcript_stop(self):
-        if self.transcript:
-            self.transcript.stop()
+        with self.tx_lock:
+            if self.transcript:
+                self.transcript.stop()
         return {"ok": True}
 
 

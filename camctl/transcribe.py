@@ -6,6 +6,7 @@ little-endian, in frames of 20 ms.
 """
 import array
 import collections
+import http.client
 import io
 import itertools
 import json
@@ -247,7 +248,7 @@ class SttClient:
         except urllib.error.HTTPError as e:
             e.close()
             raise SttError(f"the speech recogniser answered {e.code}") from e
-        except (urllib.error.URLError, OSError, ValueError) as e:
+        except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as e:
             reason = getattr(e, "reason", e)
             raise SttError(f"the speech recogniser is unreachable ({reason})") from e
 
@@ -465,6 +466,7 @@ class Side:
         self._failing = False
         self._last_request = clock()
         self._threads = []
+        self._worker_done = False
 
     # -- public
 
@@ -488,6 +490,15 @@ class Side:
 
     def alive(self):
         return not self._ended
+
+    def drain(self):
+        """End the capture but let queued and in-flight phrases finish."""
+        self.capture.close()
+
+    def finished(self):
+        """Capture ended and every phrase it produced has been dealt with."""
+        with self._cond:
+            return self._ended and self._worker_done
 
     def pending_finals(self):
         with self._cond:
@@ -556,6 +567,13 @@ class Side:
                 self._cond.wait()
 
     def _work(self):
+        try:
+            self._work_loop()
+        finally:
+            with self._cond:
+                self._worker_done = True
+
+    def _work_loop(self):
         while True:
             job = self._next_job()
             if job is None:
@@ -570,14 +588,17 @@ class Side:
             self._last_request = self.clock()
             try:
                 result = self.stt.transcribe(phrase.pcm, self.language)
-            except SttError as e:
+            except Exception as e:            # SttError, or anything unexpected
+                message = str(e) if isinstance(e, SttError) else f"the speech recogniser failed ({e})"
                 if not self._failing:
                     self._failing = True
-                    self._publish({"type": "status", "state": "error", "message": str(e)})
+                    self._publish({"type": "status", "state": "error", "message": message})
                 if kind == "final":
                     self._publish({"type": "gap",
                                    "seconds": round(phrase.end_s - phrase.start_s, 2),
                                    **self._times(phrase)})
+                    if pid in self._drafted:
+                        self._publish({"type": "drop", "id": pid})
                 continue
             if self._failing:
                 self._failing = False
@@ -642,6 +663,7 @@ class Session:
         self._sides = {}             # speaker -> Side
         self._side_srcs = {}         # speaker -> [sources]
         self._side_started = {}      # speaker -> clock() when the side started
+        self._draining = []          # replaced sides finishing their last phrases
         self._running = False
         self._files = None
         self.session = None
@@ -674,7 +696,8 @@ class Session:
             if not self._running:
                 return
             self._running = False
-            sides = list(self._sides.values())
+            sides = list(self._sides.values()) + self._draining
+            self._draining = []
         for side in sides:
             side.stop()
         with self._lock:
@@ -714,6 +737,11 @@ class Session:
         with self._lock:
             if not self._running:
                 return
+            if event.get("type") == "status" and event.get("speaker"):
+                if event.get("state") == "error":       # a side's recogniser failure
+                    self._stt_error = event.get("message")
+                elif event.get("state") == "live":
+                    self._stt_error = None
             self._publish({**event, "session": self.session})
 
     def _publish(self, event):
@@ -729,8 +757,8 @@ class Session:
             try:
                 self.stt.warm()
                 error = None
-            except SttError as e:
-                error = str(e)
+            except Exception as e:            # SttError, or anything unexpected
+                error = str(e) if isinstance(e, SttError) else f"the speech recogniser failed ({e})"
             with self._lock:
                 self._warming = False
                 self._last_warm = self.clock()
@@ -738,8 +766,9 @@ class Session:
                 was_loading = self._loading
                 self._loading = False
                 if error:
+                    if error != self._stt_error:
+                        self._emit({"type": "status", "state": "error", "message": error})
                     self._stt_error = error
-                    self._emit({"type": "status", "state": "error", "message": error})
                 elif was_loading or self._stt_error:
                     self._stt_error = None
                     self._emit({"type": "status", "state": "live"})
@@ -769,15 +798,25 @@ class Session:
                 elif wanted[speaker] != self._side_srcs[speaker]:
                     restarts.append((speaker, side,
                                      f"{label} now hears {', '.join(wanted[speaker])}"))
-                elif not side.alive() and side.pending_finals() == 0:
+                elif not side.alive():
                     restarts.append((speaker, side, f"{label}: audio capture restarted"))
+        # A replaced side is drained, not stopped: its capture ends, and the
+        # phrase being spoken (or already at speaches) still becomes a line.
         for _, old, _ in restarts:
             if old is not None:
-                old.stop()                    # joins its threads: outside the lock
+                old.drain()                   # may wait for ffmpeg: outside the lock
         with self._lock:
             if not self._running:
+                for _, old, _ in restarts:
+                    if old is not None and old not in self._draining:
+                        self._draining.append(old)
                 return
-            for speaker, _, message in restarts:
+            self._draining = [d for d in self._draining if not d.finished()]
+            for speaker, old, message in restarts:
+                if self._sides.get(speaker) is not old:
+                    continue                  # an overlapping check already did it
+                if old is not None:
+                    self._draining.append(old)
                 self._start_side(speaker, wanted[speaker])
                 if message:
                     self._emit({"type": "status", "state": "device", "speaker": speaker,

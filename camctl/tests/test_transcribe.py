@@ -251,6 +251,25 @@ class SttClientTests(unittest.TestCase):
         with wave.open(io.BytesIO(self.fake.requests[0]["file"])) as w:
             self.assertEqual(w.getnframes(), 16000)
 
+    def test_truncated_response_is_stt_error(self):
+        """A broken reply raises http.client exceptions that are not OSError."""
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        self.addCleanup(srv.close)
+
+        def serve():
+            conn, _ = srv.accept()
+            conn.recv(65536)
+            conn.sendall(b"garbage instead of a status line\r\n\r\n")
+            conn.shutdown(socket.SHUT_WR)
+            time.sleep(0.5)
+            conn.close()
+        threading.Thread(target=serve, daemon=True).start()
+        stt = transcribe.SttClient(f"http://127.0.0.1:{srv.getsockname()[1]}/v1", "m", timeout=3)
+        with self.assertRaises(transcribe.SttError):
+            stt.transcribe(tone(0.2), None)
+
     def test_clean_text(self):
         clean = transcribe.clean_text
         self.assertIsNone(clean({"text": "", "segments": []}))
@@ -400,6 +419,26 @@ class TranscriptFilesTests(unittest.TestCase):
         out = tail.communicate()[0]
         self.assertIn("before", out)
         self.assertEqual(sum(1 for line in out.splitlines() if "after" in line), 3, out)
+
+    @unittest.skipUnless(shutil.which("tail"), "no tail")
+    def test_tail_F_follows_into_the_next_session(self):
+        """The README's command for agents: one tail across calls."""
+        first = transcribe.TranscriptFiles(self.dir.name, "S1")
+        first.write(ev("line", text="call one"))
+        tail = subprocess.Popen(["tail", "-n", "+1", "-F", "current.transcript.txt"],
+                                cwd=self.dir.name, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, text=True)
+        time.sleep(0.5)
+        first.close()
+        second = transcribe.TranscriptFiles(self.dir.name, "S2")
+        self.addCleanup(second.close)
+        time.sleep(1.5)
+        second.write(ev("line", text="call two"))
+        time.sleep(1.5)
+        tail.terminate()
+        out = tail.communicate()[0]
+        self.assertIn("call one", out)
+        self.assertIn("call two", out)
 
     def test_lines_are_flushed_as_written(self):
         files = transcribe.TranscriptFiles(self.dir.name, "S")
@@ -568,6 +607,45 @@ class SideTests(unittest.TestCase):
         self.assertIn("down", status["message"])
         self.cap.feed(tone(0.8) + silence(1))
         self.assertTrue(wait_for(lambda: "line" in self.kinds()))
+
+    def test_unexpected_recogniser_exception_does_not_kill_the_side(self):
+        def respond(pcm, n):
+            if n == 0:
+                raise RuntimeError("surprise")
+            return said("back")
+        side = self.make(FakeStt(respond))
+        side.start()
+        self.cap.feed(silence(0.5) + tone(0.8) + silence(1))
+        self.assertTrue(wait_for(lambda: "status" in self.kinds()))
+        self.cap.feed(tone(0.8) + silence(1))
+        self.assertTrue(wait_for(lambda: "line" in self.kinds()))
+
+    def test_failed_final_drops_its_shown_draft(self):
+        def respond(pcm, n):
+            if len(pcm) == self.final_len:
+                raise transcribe.SttError("down")
+            return said("partial")
+        pcm = silence(0.5) + tone(2.5) + silence(1)
+        det = transcribe.PhraseDetector()
+        self.final_len = [len(p.pcm) for f in frames(pcm) for p in det.push(f) if p.kind == "final"][0]
+        side = self.make(FakeStt(respond))
+        side.start()
+        self.cap.feed(pcm, pace=0.02)
+        self.assertTrue(wait_for(lambda: "gap" in self.kinds()))
+        self.assertIn("draft", self.kinds())
+        drafted = {e["id"] for e in self.events if e["type"] == "draft"}
+        self.assertTrue(wait_for(lambda: any(e["type"] == "drop" and e["id"] in drafted
+                                             for e in self.events)))
+
+    def test_finished_after_eof_once_queue_drained(self):
+        side = self.make(FakeStt(delay=0.4))
+        side.start()
+        self.cap.feed(silence(0.3) + tone(0.8))
+        self.cap.end()
+        self.assertTrue(wait_for(lambda: len(self.stt.calls) >= 1))
+        self.assertFalse(side.finished())          # its last phrase is still at speaches
+        self.assertTrue(wait_for(side.finished))
+        self.assertIn("line", self.kinds())
 
     def test_eof_finalises_and_marks_dead(self):
         side = self.make()
@@ -764,6 +842,83 @@ class SessionTests(unittest.TestCase):
         t.join(6)
         self.assertFalse(t.is_alive(), "tick() hung")
         self.assertTrue(wait_for(lambda: s.state()["running"] is True, 2))
+
+    def test_unexpected_warm_exception_ends_loading(self):
+        stt = FakeStt()
+
+        def warm():
+            raise RuntimeError("surprise")
+        stt.warm = warm
+        s = self.make(stt)
+        s.start()
+        self.assertTrue(wait_for(lambda: not s.state()["loading"]))
+        self.assertIn("surprise", s.state()["error"])
+
+    def test_dead_capture_keeps_its_last_phrase_while_at_speaches(self):
+        s = self.make(FakeStt(delay=0.5))
+        s.start()
+        mic = self.cap(["mic1"])
+        mic.feed(silence(0.3) + tone(1.0))
+        mic.end()
+        self.assertTrue(wait_for(lambda: len(self.stt.calls) >= 1))   # the final is in flight
+        s.tick()                                                     # restarts the dead side
+        self.assertTrue(self.seen(lambda: len(self.of("line")) == 1))
+
+    def test_words_just_before_a_device_switch_are_kept(self):
+        s = self.make()
+        s.start()
+        self.cap(["mic1"]).feed(silence(0.3) + tone(1.0))          # still talking, no pause
+        time.sleep(0.3)
+        self.srcs["mic"] = "headset_mic"
+        s.tick()
+        self.assertTrue(self.seen(lambda: len(self.of("line")) == 1))
+        self.assertEqual(self.of("line")[0]["speaker"], "me")
+
+    def test_recogniser_failure_mid_call_shows_in_state(self):
+        calls = [0]
+
+        def respond(pcm, n):
+            calls[0] += 1
+            if calls[0] == 1:
+                raise transcribe.SttError("the speech recogniser is unreachable (refused)")
+            return said("ok")
+        s = self.make(FakeStt(respond))
+        s.start()
+        self.assertTrue(wait_for(lambda: not s.state()["loading"]))
+        self.cap(["mic1"]).feed(silence(0.3) + tone(0.8) + silence(1))
+        self.assertTrue(wait_for(lambda: s.state()["error"] is not None))
+        self.assertIn("unreachable", s.state()["error"])
+        self.cap(["mic1"]).feed(tone(0.8) + silence(1))
+        self.assertTrue(wait_for(lambda: s.state()["error"] is None))
+
+    def test_failed_warm_retries_do_not_repeat_the_error(self):
+        stt = FakeStt()
+
+        def warm():
+            raise transcribe.SttError("down")
+        stt.warm = warm
+        s = self.make(stt)
+        s.start()
+        self.assertTrue(wait_for(lambda: s.state()["error"]))
+        for _ in range(3):
+            s.tick()
+            time.sleep(0.05)
+        self.drain()
+        self.assertEqual(len([e for e in self.of("status") if e.get("state") == "error"]), 1)
+
+    def test_overlapping_source_checks_start_one_side_each(self):
+        s = self.make()
+        s.start()
+        self.srcs["mic"] = "headset_mic"
+        threads = [threading.Thread(target=s.tick) for _ in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(5)
+        s.stop()
+        open_caps = [c for c in self.captures if not c.closed]
+        self.assertEqual(open_caps, [])
+        self.assertEqual(len([c for c in self.captures if c.sources == ["headset_mic"]]), 1)
 
     def test_stop_while_request_in_flight(self):
         before = threading.active_count()

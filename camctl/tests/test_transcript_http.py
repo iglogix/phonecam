@@ -198,6 +198,40 @@ class TranscriptHttpTests(tc.HttpBase):
         _, st = self.json("GET", "/api/state")
         self.assertEqual([r["name"] for r in st["recordings"]], ["2026-12-01_100000_call.mp3"])
 
+    def test_concurrent_starts_leave_one_session(self):
+        threads = [threading.Thread(target=self.start) for _ in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(10)
+        self.json("POST", "/api/transcript", {"action": "stop"})
+        self.assertEqual([c.sources for c in self.captures if not c.closed], [])
+
+    def test_webcam_recovery_runs_before_live_text(self):
+        order = []
+
+        class SlowTranscript:
+            def tick(self):
+                order.append("text")
+
+            def state(self):
+                return {"running": True}
+
+            def stop(self):
+                pass
+        spawn = self.sys.spawn
+
+        def recording_spawn(*a, **kw):
+            order.append("camera")
+            return spawn(*a, **kw)
+        self.sys.spawn = recording_spawn
+        self.assertTrue(self.app.stream_start("back", 2.0, "MOTO0000001")["ok"])
+        order.clear()
+        self.sys.procs.clear()                      # the stream dropped
+        self.app.transcript = SlowTranscript()
+        self.app.watch_tick()
+        self.assertEqual(order, ["camera", "text"])
+
     def test_watch_tick_follows_devices(self):
         self.start()
         self.sys.sources_output = "mic\theadset\noutput\tout1.monitor\noutput\tout2.monitor\n"

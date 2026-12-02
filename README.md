@@ -93,9 +93,9 @@ Live text is meant to be read by other programs, for example an AI agent that fo
 |---|---|
 | Live feed | `curl -sN http://127.0.0.1:8787/api/transcript/stream` (Server-Sent Events) |
 | Current call so far | `curl -s http://127.0.0.1:8787/api/transcript` |
-| Files | `tail -n +1 -f ~/Recordings/calls/current.transcript.txt` (or `.jsonl`) |
+| Files | `tail -n +1 -F ~/Recordings/calls/current.transcript.txt` (or `.jsonl`) |
 
-`current.transcript.txt` and `.jsonl` always point at the running (or last) session's files, `<date>_<time>_<name>.transcript.txt` / `.jsonl`, next to the recordings. The `.txt` has one readable line per phrase (`14:03:12  Them  Can you walk me through it?`); the `.jsonl` and the feed have one JSON object per event:
+`current.transcript.txt` and `.jsonl` are always the running (or last) session's files (use `tail -F`, which follows the name into the next session), `<date>_<time>_<name>.transcript.txt` / `.jsonl`, next to the recordings. The `.txt` has one readable line per phrase (`14:03:12  Them  Can you walk me through it?`); the `.jsonl` and the feed have one JSON object per event:
 
 ```json
 {"type": "line", "session": "2026-12-02_140300_call", "id": 17, "speaker": "them",

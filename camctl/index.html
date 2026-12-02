@@ -124,7 +124,7 @@
       <div id="txNote" class="note" hidden></div>
       <div id="txList" class="txlist" role="log" aria-live="polite"></div>
       <p class="under">Me is your microphone, Them is everything the computer plays.
-        Other programs can read the text: <code>~/Recordings/calls/current.transcript.txt</code>
+        Other programs can read the text: <code>tail -F ~/Recordings/calls/current.transcript.txt</code>
         or <code>curl -sN http://127.0.0.1:8787/api/transcript/stream</code>.</p>
     </section>
   </section>
@@ -425,7 +425,7 @@ function txApply(e) {
     const row = tx.rows.get(e.id);
     if (row) { row.remove(); tx.rows.delete(e.id); }
   } else if (e.type === "gap") {
-    txScroll(list => list.append(txRow(time, who, `${Math.round(e.seconds)} s skipped (the recogniser fell behind)`, "gap")));
+    txScroll(list => list.append(txRow(time, who, `${Math.round(e.seconds)} s of audio skipped`, "gap")));
   } else if (e.type === "status" && e.message && e.state !== "loading") {
     $("txStatus").textContent = e.message;
   }
