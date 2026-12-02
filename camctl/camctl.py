@@ -28,6 +28,8 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import transcribe
+
 PORT = 8787
 ADB = "/usr/bin/adb"
 LOOPBACK_DEV = "/dev/video10"
@@ -39,6 +41,9 @@ SCRCPY_MIN_ANDROID = 12    # scrcpy --video-source=camera needs Android 12
 WEB_STALE_SECONDS = 3      # no frame from the phone page for this long = not live
 MAX_FRAME_BYTES = 4 << 20
 CHROME = "com.android.chrome"
+STT_URL = "http://127.0.0.1:8000/v1"
+STT_MODEL = "deepdml/faster-whisper-large-v3-turbo-ct2"
+LANGUAGES = ("auto", "en", "ru", "uk", "de", "fr", "es", "it", "pl", "pt")
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 
@@ -110,6 +115,31 @@ def validate_stream_request(body):
     if not isinstance(mic, bool):
         raise ValueError("mic must be true or false")
     return facing, round(zoom, 1), serial, mic
+
+
+def parse_sources(text):
+    """`callrec sources` output -> {"mic": str, "outputs": [str]}."""
+    mic, outputs = None, []
+    for line in text.splitlines():
+        kind, _, value = line.partition("\t")
+        if kind == "mic" and value:
+            mic = value
+        elif kind == "output" and value:
+            outputs.append(value)
+    if mic is None:
+        raise ValueError("callrec named no microphone")
+    return {"mic": mic, "outputs": outputs}
+
+
+def validate_transcript_request(body):
+    """-> (name, language or None). Raises ValueError with a readable message."""
+    name = body.get("name") or ""
+    if not isinstance(name, str):
+        raise ValueError("name must be text")
+    language = body.get("language") or "auto"
+    if language not in LANGUAGES:
+        raise ValueError(f"language must be one of {', '.join(LANGUAGES)}")
+    return name, None if language == "auto" else language
 
 
 def android_major(text):
@@ -322,8 +352,12 @@ class FfmpegSink:
 
 class App:
     def __init__(self, system, recordings_dir, phonecam, callrec, state_dir,
-                 sink=None, port=PORT):
+                 sink=None, port=PORT, stt=None, open_capture=None):
         self.sys = system
+        self.stt = stt                    # transcribe.SttClient, None = live text off
+        self.open_capture = open_capture  # list of sources -> capture
+        self.hub = transcribe.Hub()
+        self.transcript = None            # the current or last transcribe.Session
         self.sink = sink
         self.port = port          # the phone reaches us on the same port number
         self.android = {}         # serial -> Android major version (or None)
@@ -359,6 +393,7 @@ class App:
             "stream": stream,
             "recorder": self._recorder_state(),
             "recordings": self._recordings(),
+            "transcript": self.transcript.state() if self.transcript else {"running": False},
         }
 
     def _phones(self):
@@ -520,7 +555,10 @@ class App:
 
     def watch_tick(self):
         """Called every few seconds: if the stream the user started has gone
-        (phone unplugged, another app took the camera), start it again."""
+        (phone unplugged, another app took the camera), start it again.
+        Live text follows device changes from here too."""
+        if self.transcript:
+            self.transcript.tick()
         with self.lock:
             if self.web:
                 self._web_watch()
@@ -621,6 +659,30 @@ class App:
         return {"ok": True}
 
 
+    # -- live text
+
+    def _audio_sources(self):
+        rc, out = self.sys.run([self.callrec, "sources"], timeout=10)
+        if rc != 0:
+            raise RuntimeError(out.strip() or "callrec found no audio devices")
+        return parse_sources(out)
+
+    def transcript_start(self, name, language):
+        if self.stt is None:
+            return {"ok": False, "error": "live text is not set up"}
+        self.transcript_stop()
+        self.transcript = transcribe.Session(name, language, self._audio_sources,
+                                             self.open_capture, self.stt, self.hub,
+                                             self.recordings_dir)
+        self.transcript.start()
+        return {"ok": True}
+
+    def transcript_stop(self):
+        if self.transcript:
+            self.transcript.stop()
+        return {"ok": True}
+
+
 # ----------------------------------------------------------------------- http
 
 class Handler(BaseHTTPRequestHandler):
@@ -666,6 +728,12 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, self.app.web_config())
         elif path == "/api/state":
             self._send(200, self.app.state())
+        elif path == "/api/transcript":
+            t = self.app.transcript
+            self._send(200, {"session": t.state() if t else {"running": False},
+                             "lines": self.app.hub.lines()})
+        elif path == "/api/transcript/stream":
+            self._event_stream()
         elif path.startswith("/recordings/"):
             self._recording(urllib.parse.unquote(path[len("/recordings/"):]))
         else:
@@ -707,7 +775,7 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as e:
                 self._send(400, {"error": str(e)})
             return
-        if path not in ("/api/stream", "/api/recorder"):
+        if path not in ("/api/stream", "/api/recorder", "/api/transcript"):
             self._send(404, {"error": "not found"})
             return
         try:
@@ -716,6 +784,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("the request body must be a JSON object")
             if path == "/api/stream":
                 result = self._stream(body)
+            elif path == "/api/transcript":
+                result = self._transcript(body)
             else:
                 result = self.app.recorder(body.get("action"), body.get("name"))
         except ValueError as e:                      # includes JSONDecodeError
@@ -731,6 +801,45 @@ class Handler(BaseHTTPRequestHandler):
         if action != "start":
             raise ValueError("action must be start or stop")
         return self.app.stream_start(*validate_stream_request(body))
+
+
+    def _transcript(self, body):
+        action = body.get("action")
+        if action == "stop":
+            return self.app.transcript_stop()
+        if action != "start":
+            raise ValueError("action must be start or stop")
+        return self.app.transcript_start(*validate_transcript_request(body))
+
+    def _event_stream(self):
+        """Server-Sent Events: the live text feed, until the client goes away."""
+        try:
+            last_id = int(self.headers.get("Last-Event-ID", ""))
+        except ValueError:
+            last_id = None
+        self.close_connection = True
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+        sub = self.app.hub.subscribe(last_id)
+        try:
+            while True:
+                item = sub.get(transcribe.SSE_KEEPALIVE_S)
+                if item is None:
+                    if sub.lost:
+                        return          # too far behind; the client resumes by id
+                    self.wfile.write(b": keepalive\n\n")
+                    continue
+                event_id, event = item
+                data = json.dumps(event, ensure_ascii=False)
+                self.wfile.write(f"id: {event_id}\ndata: {data}\n\n".encode())
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return
+        finally:
+            sub.close()
 
 
 def make_server(app, port=PORT):
@@ -753,7 +862,11 @@ def main():
               phonecam=os.path.join(REPO, "scripts", "phonecam.sh"),
               callrec=os.path.join(REPO, "scripts", "callrec.sh"),
               state_dir=state_dir,
-              sink=FfmpegSink(LOOPBACK_DEV, os.path.join(state_dir, "ffmpeg.log")))
+              sink=FfmpegSink(LOOPBACK_DEV, os.path.join(state_dir, "ffmpeg.log")),
+              stt=transcribe.SttClient(os.environ.get("CAMCTL_STT_URL", STT_URL),
+                                       os.environ.get("CAMCTL_STT_MODEL", STT_MODEL)),
+              open_capture=lambda srcs: transcribe.FfmpegCapture(
+                  srcs, os.path.join(state_dir, "capture.log")))
     server = make_server(app, args.port)
 
     def watch():

@@ -80,6 +80,7 @@ class FakeSystem:
         self.clock = 1000.0
         self.android = {"MOTO0000001": "15", S9: "10"}   # serial -> getprop output
         self.reverse_ok = True
+        self.sources_output = "mic\tmic1\noutput\tout1.monitor\noutput\tout2.monitor\n"
 
     def run(self, argv, timeout=10, env=None):
         self.calls.append(list(argv))
@@ -97,6 +98,8 @@ class FakeSystem:
             return 255, "error: closed"       # the USB link drops while switching
         if argv[-1] == "wait-for-device":
             return 0, ""
+        if argv[-1] == "sources":
+            return (0, self.sources_output) if self.sources_output else (1, "No output devices found")
         if argv[-1] == "info":
             return 0, "".join(f"{k}={v}\n" for k, v in self.rec.items())
         if "start" in argv:

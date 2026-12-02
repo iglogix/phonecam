@@ -717,6 +717,28 @@ class SessionTests(unittest.TestCase):
         time.sleep(0.1)
         self.assertEqual(self.stt.warms, 2)
 
+    def test_device_change_while_a_line_is_published_does_not_hang(self):
+        calls = [0]
+        s = None
+
+        def sources():
+            calls[0] += 1
+            if calls[0] > 1:               # inside tick(), under the session's lock
+                self.cap(["mic1"]).feed(silence(0.3) + tone(0.8) + silence(1))
+                time.sleep(0.5)             # the worker now tries to publish its line
+                return {"mic": "other", "outputs": self.srcs["outputs"]}
+            return dict(self.srcs)
+        self.stt = FakeStt()
+        s = transcribe.Session("x", None, sources, self.open_capture, self.stt, self.hub,
+                               self.dir.name, clock=lambda: self.now[0], now=lambda: T0)
+        self.addCleanup(s.stop)
+        s.start()
+        t = threading.Thread(target=s.tick, daemon=True)
+        t.start()
+        t.join(6)
+        self.assertFalse(t.is_alive(), "tick() hung")
+        self.assertTrue(wait_for(lambda: s.state()["running"] is True, 2))
+
     def test_stop_while_request_in_flight(self):
         before = threading.active_count()
         s = self.make(FakeStt(delay=0.5))

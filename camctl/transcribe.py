@@ -595,10 +595,13 @@ class Side:
                 "end": end.isoformat(timespec="milliseconds")}
 
     def _publish(self, event):
+        # Checked under our lock, emitted outside it, so a worker never holds
+        # our lock while waiting for the session's. stop() joins this thread,
+        # so nothing is emitted once stop() has returned.
         with self._cond:
             if self._stopping:
                 return
-            self._emit({"speaker": self.speaker, **event})
+        self._emit({"speaker": self.speaker, **event})
 
 
 # ----------------------------------------------------------------- session
@@ -640,7 +643,8 @@ class Session:
         self._warming = False
         self._warm_failed = False
         self._last_warm = clock()
-        self._error = None
+        self._stt_error = None       # speaches unreachable or failing
+        self._device_error = None    # no audio devices / capture failed
         self._warning = None
 
     # -- public
@@ -655,7 +659,7 @@ class Session:
             self._running = True
             self._loading = True
             self._emit({"type": "status", "state": "loading", "message": "loading the speech model…"})
-            self._follow_sources(initial=True)
+        self._follow_sources()
         self._warm()
 
     def stop(self):
@@ -671,22 +675,30 @@ class Session:
             self._files.close()
 
     def tick(self):
+        """Never holds the session lock while stopping a side or running
+        callrec: a side's worker may be waiting for that lock to publish."""
         with self._lock:
             if not self._running:
                 return
-            if self._warm_failed and not self._warming:
-                self._warm()
-            self._follow_sources()
+            retry = self._warm_failed and not self._warming
+        if retry:
+            self._warm()
+        self._follow_sources()
+        with self._lock:
+            if not self._running:
+                return
             self._check_silence()
             busy = max([self._last_warm] + [s.last_request_at() for s in self._sides.values()])
-            if self.clock() - busy >= KEEPWARM_S and not self._warming:
-                self._warm()
+            idle = self.clock() - busy >= KEEPWARM_S and not self._warming
+        if idle:
+            self._warm()
 
     def state(self):
         with self._lock:
             return {"running": self._running, "session": self.session, "name": self.name,
                     "language": self.language or "auto", "started": self.started,
-                    "loading": self._loading, "error": self._error, "warning": self._warning}
+                    "loading": self._loading, "error": self._device_error or self._stt_error,
+                    "warning": self._warning}
 
     # -- internals
 
@@ -702,8 +714,9 @@ class Session:
         self._files.write(event)
 
     def _warm(self):
-        self._warming = True
-        self._last_warm = self.clock()
+        with self._lock:
+            self._warming = True
+            self._last_warm = self.clock()
 
         def run():
             try:
@@ -718,43 +731,56 @@ class Session:
                 was_loading = self._loading
                 self._loading = False
                 if error:
-                    self._error = error
+                    self._stt_error = error
                     self._emit({"type": "status", "state": "error", "message": error})
-                elif was_loading or self._error:
-                    self._error = None
+                elif was_loading or self._stt_error:
+                    self._stt_error = None
                     self._emit({"type": "status", "state": "live"})
         threading.Thread(target=run, daemon=True, name="transcribe-warm").start()
 
-    def _follow_sources(self, initial=False):
+    def _follow_sources(self):
         try:
-            srcs = self._sources()
-        except Exception as e:                    # callrec failed: no devices
-            self._error = f"no audio devices: {e}"
-            if initial:
-                self._emit({"type": "status", "state": "error", "message": self._error})
+            srcs = self._sources()            # runs callrec: outside the lock
+        except Exception as e:                # callrec failed: no devices
+            message = f"no audio devices: {e}"
+            with self._lock:
+                if message != self._device_error:
+                    self._emit({"type": "status", "state": "error", "message": message})
+                self._device_error = message
             return
         wanted = {"me": [srcs["mic"]], "them": list(srcs["outputs"])}
-        for speaker in self.SPEAKERS:
-            side = self._sides.get(speaker)
-            if side is None:
-                self._start_side(speaker, wanted[speaker])
-            elif wanted[speaker] != self._side_srcs[speaker]:
-                side.stop()
-                self._start_side(speaker, wanted[speaker])
+        restarts = []                         # (speaker, old side or None, message or None)
+        with self._lock:
+            if not self._running:
+                return
+            self._device_error = None
+            for speaker in self.SPEAKERS:
+                side = self._sides.get(speaker)
                 label = "Me" if speaker == "me" else "Them"
-                self._emit({"type": "status", "state": "device", "speaker": speaker,
-                            "message": f"{label} now hears {', '.join(wanted[speaker])}"})
-            elif not side.alive() and side.pending_finals() == 0:
-                side.stop()
+                if side is None:
+                    restarts.append((speaker, None, None))
+                elif wanted[speaker] != self._side_srcs[speaker]:
+                    restarts.append((speaker, side,
+                                     f"{label} now hears {', '.join(wanted[speaker])}"))
+                elif not side.alive() and side.pending_finals() == 0:
+                    restarts.append((speaker, side, f"{label}: audio capture restarted"))
+        for _, old, _ in restarts:
+            if old is not None:
+                old.stop()                    # joins its threads: outside the lock
+        with self._lock:
+            if not self._running:
+                return
+            for speaker, _, message in restarts:
                 self._start_side(speaker, wanted[speaker])
-                self._emit({"type": "status", "state": "device", "speaker": speaker,
-                            "message": "audio capture restarted"})
+                if message:
+                    self._emit({"type": "status", "state": "device", "speaker": speaker,
+                                "message": message})
 
     def _start_side(self, speaker, srcs):
         try:
             capture = self._open_capture(srcs)
         except OSError as e:
-            self._error = f"cannot capture audio: {e}"
+            self._device_error = f"cannot capture audio: {e}"
             self._sides.pop(speaker, None)
             return
         side = Side(speaker, capture, self.stt, self._emit, lambda: next(self._ids),
