@@ -1,0 +1,161 @@
+"""Live call text: capture each side of a call, cut it into phrases at pauses,
+transcribe them with a local speaches server, and publish the text.
+
+Standard library only. Audio everywhere is 16 kHz mono signed 16-bit
+little-endian, in frames of 20 ms.
+"""
+import array
+import collections
+import math
+
+RATE = 16000
+FRAME_MS = 20
+FRAME_BYTES = RATE * FRAME_MS // 1000 * 2      # 640
+
+# Phrase detection (see the design doc; tuned on recorded calls).
+START_SPEECH_MS = 100      # this much speech opens a phrase
+PREROLL_MS = 300           # audio kept from before the opening, for first syllables
+END_SILENCE_MS = 500       # this much non-speech closes a phrase (600 left 12% of phrases
+                           # running into MAX_PHRASE_S on recorded calls; 400 split sentences)
+MAX_PHRASE_S = 10          # longer phrases are cut ...
+CUT_SEARCH_S = 2           # ... at the quietest moment of their last 2 s
+CUT_WINDOW_MS = 100
+MIN_SPEECH_MS = 300        # phrases with less speech than this are dropped
+DRAFT_EVERY_S = 1.0        # a draft of an open phrase this often
+ABS_MIN_RMS = 300          # never speech below this loudness
+SPEECH_RATIO = 3.0         # speech = this many times the noise floor
+
+# Session behaviour.
+FINAL_MAX_WAIT_S = 5
+SOURCES_EVERY_S = 3
+KEEPWARM_S = 240
+SILENT_SIDE_WARN_S = 60
+REPLAY_EVENTS = 2000
+SSE_KEEPALIVE_S = 15
+
+
+def _frames(ms):
+    return max(1, ms // FRAME_MS)
+
+
+def frame_rms(frame):
+    """Root-mean-square loudness of 16-bit samples."""
+    samples = array.array("h")
+    samples.frombytes(frame[:len(frame) - len(frame) % 2])
+    if not samples:
+        return 0.0
+    return math.sqrt(sum(s * s for s in samples) / len(samples))
+
+
+Phrase = collections.namedtuple("Phrase", "kind pcm start_s end_s")
+
+
+class PhraseDetector:
+    """Feed 20 ms frames; get drafts of the open phrase and finished phrases.
+
+    Times are seconds of audio since the detector started.
+    """
+
+    def __init__(self):
+        self._n = 0                       # frames seen
+        self._floor = None                # noise floor (RMS)
+        self._recent = collections.deque(maxlen=_frames(PREROLL_MS) + _frames(START_SPEECH_MS))
+        self._run = 0                     # consecutive speech frames while idle
+        self._phrase = None               # list of (frame, rms, is_speech) while open
+        self._start = 0                   # frame index where the open phrase starts
+        self._silence = 0                 # consecutive non-speech frames in the phrase
+        self._next_draft = 0
+        self.last_voice_s = None
+
+    def _is_speech(self, rms):
+        if self._floor is None:
+            # Capped, so audio that starts mid-sentence is not taken as noise.
+            self._floor = min(rms, ABS_MIN_RMS)
+        speech = rms > max(ABS_MIN_RMS, self._floor * SPEECH_RATIO)
+        if not speech:
+            weight = 0.3 if rms < self._floor else 0.005    # fast down, slow up
+            self._floor += (rms - self._floor) * weight
+        return speech
+
+    def push(self, frame):
+        rms = frame_rms(frame)
+        speech = self._is_speech(rms)
+        index = self._n
+        self._n += 1
+        if speech:
+            self.last_voice_s = self._n * FRAME_MS / 1000
+        if self._phrase is None:
+            return self._idle(frame, rms, speech, index)
+        return self._open(frame, rms, speech)
+
+    def flush(self):
+        """Finish an open phrase now (end of audio, or stop)."""
+        out = []
+        if self._phrase is not None:
+            out = self._finish(len(self._phrase))
+        self._recent.clear()
+        self._run = 0
+        return out
+
+    # -- states
+
+    def _idle(self, frame, rms, speech, index):
+        self._recent.append((frame, rms, speech))
+        self._run = self._run + 1 if speech else 0
+        if self._run < _frames(START_SPEECH_MS):
+            return []
+        keep = min(len(self._recent), _frames(PREROLL_MS) + self._run)
+        self._phrase = list(self._recent)[-keep:]
+        self._start = index + 1 - keep
+        self._silence = 0
+        self._next_draft = _frames(int(DRAFT_EVERY_S * 1000))
+        self._recent.clear()
+        self._run = 0
+        return []
+
+    def _open(self, frame, rms, speech):
+        self._phrase.append((frame, rms, speech))
+        self._silence = 0 if speech else self._silence + 1
+        if self._silence >= _frames(END_SILENCE_MS):
+            return self._finish(len(self._phrase))
+        if len(self._phrase) >= _frames(MAX_PHRASE_S * 1000):
+            return self._finish(self._cut_point(), carry_on=True)
+        if len(self._phrase) >= self._next_draft:
+            self._next_draft += _frames(int(DRAFT_EVERY_S * 1000))
+            return [self._make("draft", len(self._phrase))]
+        return []
+
+    # -- helpers
+
+    def _cut_point(self):
+        """Frame count to keep: the middle of the quietest window near the end."""
+        window = _frames(CUT_WINDOW_MS)
+        first = len(self._phrase) - _frames(CUT_SEARCH_S * 1000)
+        loud = [rms for _, rms, _ in self._phrase]
+        best = min(range(first, len(loud) - window + 1),
+                   key=lambda i: sum(loud[i:i + window]))
+        return best + window // 2
+
+    def _make(self, kind, count):
+        pcm = b"".join(f for f, _, _ in self._phrase[:count])
+        start = self._start * FRAME_MS / 1000
+        return Phrase(kind, pcm, start, start + count * FRAME_MS / 1000)
+
+    def _finish(self, count, carry_on=False):
+        speech = sum(1 for _, _, s in self._phrase[:count] if s)
+        out = []
+        if speech >= _frames(MIN_SPEECH_MS):
+            out.append(self._make("final", count))
+        rest = self._phrase[count:]
+        if carry_on:
+            self._start += count
+            self._phrase = rest
+            self._silence = 0
+            for _, _, s in rest:
+                self._silence = 0 if s else self._silence + 1
+            self._next_draft = _frames(int(DRAFT_EVERY_S * 1000))
+            while self._next_draft <= len(rest):
+                self._next_draft += _frames(int(DRAFT_EVERY_S * 1000))
+        else:
+            self._phrase = None
+        return out
